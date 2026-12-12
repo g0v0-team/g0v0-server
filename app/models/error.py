@@ -69,6 +69,11 @@ class ErrorType(Enum):
     FIELDS_MISSING = ("fields_missing", 422, "The following fields are required: {required}")
     INVALID_RULESET_ID = ("invalid_ruleset_id", 422, "Invalid ruleset ID")
     INVALID_BEATMAPSET_TYPE = ("invalid_beatmapset_type", 422, "Invalid beatmapset type")
+    UNSUPPORTED_BEATMAPSET_SEARCH_FILTER = (
+        "unsupported_beatmapset_search_filter",
+        400,
+        "These beatmap search filters are not supported on this server: {filters}",
+    )
     BEATMAP_LOOKUP_ARGS_MISSING = (
         "beatmap_lookup_args_missing",
         422,
