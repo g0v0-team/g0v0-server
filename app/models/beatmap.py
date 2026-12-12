@@ -69,9 +69,72 @@ class Language(IntEnum):
     OTHER = 14
 
 
-def _parse_list(v: Any):
+# Search uses upstream IDs. The persisted Language enum has the two names reversed.
+_SEARCH_LANGUAGE_IDS = {language.name.lower(): language.value for language in Language}
+_SEARCH_LANGUAGE_IDS.update(spanish=10, italian=11)
+
+
+def _parse_search_language(v: Any) -> Any:
     if isinstance(v, str):
-        return v.split(".")
+        value = v.strip().lower()
+        return _SEARCH_LANGUAGE_IDS.get(value, value)
+    return v
+
+
+def _parse_dot_separated(v: Any) -> Any:
+    """Normalise a multi-select query parameter into a list of raw values.
+
+    FastAPI collects list-typed query parameters via ``getlist``, so a single
+    ``r=A.B.C`` reaches the model as ``["A.B.C"]`` rather than a bare string.
+    osu! clients join multi-select values with dots (``string.Join('.', ...)``),
+    while repeated parameters (``r=A&r=B``) are equally valid, so both forms are
+    flattened here. Empty segments left behind by e.g. ``r=`` are dropped so the
+    field degrades to "no filter" instead of failing validation.
+    """
+    if isinstance(v, str):
+        v = [v]
+    elif not isinstance(v, (list, tuple)):
+        return v
+
+    values: list[Any] = []
+    for item in v:
+        if isinstance(item, str):
+            values.extend(part for part in item.split(".") if part)
+        else:
+            values.append(item)
+    return values
+
+
+_PLAYED_ALIASES = {
+    "any": "any",
+    "played": "played",
+    "unplayed": "unplayed",
+    "true": "played",
+    "false": "any",
+    "1": "played",
+    "0": "any",
+    "on": "played",
+    "off": "any",
+    "yes": "played",
+    "no": "any",
+    "y": "played",
+    "n": "any",
+    "t": "played",
+    "f": "any",
+}
+
+
+def _parse_played(v: Any) -> Any:
+    """Normalise the ``played`` filter, accepting the legacy boolean spelling.
+
+    osu! clients send ``played=any|played|unplayed``; older callers of this
+    server sent ``played=true|false``, which maps onto the former as
+    "only played" / "no filter".
+    """
+    if isinstance(v, bool):
+        return "played" if v else "any"
+    if isinstance(v, str):
+        return _PLAYED_ALIASES.get(v.strip().lower(), v)
     return v
 
 
@@ -83,7 +146,7 @@ class SearchQueryModel(BaseModel):
     q: str = Field("", description="Search keywords")
     c: Annotated[
         list[Literal["recommended", "converts", "follows", "spotlights", "featured_artists"]],
-        BeforeValidator(_parse_list),
+        BeforeValidator(_parse_dot_separated),
         PlainSerializer(lambda x: ".".join(x)),
     ] = Field(
         default_factory=list,
@@ -93,6 +156,7 @@ class SearchQueryModel(BaseModel):
         ),
     )
     m: int | None = Field(None, description="Game mode", alias="m")
+    g: int | None = Field(None, description="Genre id, as defined by the osu! API")
     s: Literal[
         "any",
         "leaderboard",
@@ -111,29 +175,11 @@ class SearchQueryModel(BaseModel):
             "qualified / loved / favourites / pending / wip / graveyard / mine"
         ),
     )
-    l: Literal[  # noqa: E741
-        "any",
-        "unspecified",
-        "english",
-        "japanese",
-        "chinese",
-        "instrumental",
-        "korean",
-        "french",
-        "german",
-        "swedish",
-        "spanish",
-        "italian",
-        "russian",
-        "polish",
-        "other",
-    ] = Field(
-        default="any",
-        description=(
-            "Language: any / unspecified / english / japanese / chinese / "
-            "instrumental / korean / french / german / swedish / spanish / "
-            "italian / russian / polish / other"
-        ),
+    l: Annotated[int, BeforeValidator(_parse_search_language, json_schema_input_type=int | str)] = Field(  # noqa: E741
+        0,
+        ge=0,
+        le=14,
+        description="osu! language ID (0 = any); legacy English names such as 'chinese' are also accepted",
     )
     sort: Literal[
         "title_asc",
@@ -165,15 +211,18 @@ class SearchQueryModel(BaseModel):
     )
     e: Annotated[
         list[Literal["video", "storyboard"]],
-        BeforeValidator(_parse_list),
+        BeforeValidator(_parse_dot_separated),
         PlainSerializer(lambda x: ".".join(x)),
     ] = Field(default_factory=list, description="Extra: video / storyboard")
-    r: Annotated[list[Rank], BeforeValidator(_parse_list), PlainSerializer(lambda x: ".".join(x))] = Field(
+    r: Annotated[list[Rank], BeforeValidator(_parse_dot_separated), PlainSerializer(lambda x: ".".join(x))] = Field(
         default_factory=list, description="Achieved ranks"
     )
-    played: bool = Field(
-        default=False,
-        description="Played before",
+    played: Annotated[
+        Literal["any", "played", "unplayed"],
+        BeforeValidator(_parse_played, json_schema_input_type=Literal["any", "played", "unplayed"] | bool),
+    ] = Field(
+        default="any",
+        description="Played filter: any / played / unplayed",
     )
     nsfw: bool = Field(
         default=False,
