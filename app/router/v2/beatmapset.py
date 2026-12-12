@@ -58,6 +58,7 @@ class BeatmapsetRatingResponse(BaseModel):
     name="Search beatmapsets",
     tags=["Beatmapsets"],
     response_model=SearchBeatmapsetsResp,
+    responses={400: {"description": "The request uses a personalized search filter not supported by this server."}},
 )
 @asset_proxy_response
 async def search_beatmapset(
@@ -115,16 +116,17 @@ async def search_beatmapset(
                 except ValueError:
                     cursor[field_name] = field_value
 
-    if (
-        "recommended" in query.c
-        or len(query.r) > 0
-        or query.played
-        or "follows" in query.c
-        or "mine" in query.s
-        or "favourites" in query.s
-    ):
-        # TODO: search locally
-        return SearchBeatmapsetsResp(total=0, beatmapsets=[])
+    # These filters depend on the local user; forwarding them with the shared
+    # upstream credentials would use the wrong account's data.
+    unsupported = [value for value in ("recommended", "follows") if value in query.c]
+    if query.r:
+        unsupported.append("r")
+    if query.played != "any":
+        unsupported.append(query.played)
+    if query.s in ("mine", "favourites"):
+        unsupported.append(query.s)
+    if unsupported:
+        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"filters": ", ".join(unsupported)})
 
     # Generate hash for query and cursor for caching
     query_hash = generate_hash(query.model_dump())
