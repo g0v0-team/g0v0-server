@@ -129,15 +129,17 @@ class BeatmapsetFetcher(BaseFetcher):
             cache_data["nsfw"] = query.nsfw
         if query.m is not None:
             cache_data["m"] = query.m
+        if query.g is not None:
+            cache_data["g"] = query.g
         if query.c:
             cache_data["c"] = query.c
-        if query.l != "any":  # Check language default value
+        if query.l != 0:  # Check language default value
             cache_data["l"] = query.l
         if query.e:
             cache_data["e"] = query.e
         if query.r:
             cache_data["r"] = query.r
-        if query.played is not False:
+        if query.played != "any":  # Only add non-default values
             cache_data["played"] = query.played
 
         # Add cursor
