@@ -8,8 +8,6 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: osu_api_server
-    ports:
-      - "8000:8000"
     environment:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
@@ -77,6 +75,9 @@ services:
 
   nginx:
     image: nginx:1.25-alpine
+    depends_on:
+      - app
+      - realtime
     ports:
       - "8000:80"
     volumes:
