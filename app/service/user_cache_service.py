@@ -247,12 +247,10 @@ class UserCacheService:
         """Invalidate user info cache."""
         try:
             # Delete user info cache
-            keys = await self.redis.keys(f"user:{user_id}:ruleset:*")
-            if await self.redis.exists(f"user:{user_id}"):
-                keys.append(f"user:{user_id}")
-            if keys:
-                await self.redis.delete(*keys)
-                logger.info(f"Invalidated {len(keys)} cache entries for user {user_id}")
+            keys = [self._get_user_cache_key(user_id), *(self._get_user_cache_key(user_id, mode) for mode in GameMode)]
+            removed = await self.redis.unlink(*keys)
+            if removed:
+                logger.info(f"Invalidated {removed} cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user cache: {e}")
 
