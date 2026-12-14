@@ -74,6 +74,7 @@ from app.models.score import (
 from app.plugins import hub
 from app.service.beatmap_cache_service import get_beatmap_cache_service
 from app.service.user_cache_service import refresh_user_cache_background
+from app.service.verification_service import lock_user
 from app.v2_ipc import get_ipc_client
 
 from .router import router
@@ -92,7 +93,7 @@ from httpx import HTTPError
 from pydantic import BaseModel
 from pyrate_limiter import Duration, Rate
 from sqlalchemy.orm import joinedload
-from sqlmodel import col, exists, func, select
+from sqlmodel import col, exists, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 READ_SCORE_TIMEOUT = 10
@@ -1442,14 +1443,17 @@ async def pin_score(
     """
     # Get user ID immediately to avoid lazy loading issues
     user_id = current_user.id
+    await lock_user(db, user_id)
 
     score_record = (
         await db.exec(
-            select(Score).where(
+            select(Score)
+            .where(
                 Score.id == score_id,
                 Score.user_id == user_id,
                 col(Score.passed).is_(True),
             )
+            .with_for_update()
         )
     ).first()
     if not score_record:
@@ -1461,17 +1465,19 @@ async def pin_score(
     next_order = (
         (
             await db.exec(
-                select(func.max(Score.pinned_order)).where(
-                    Score.user_id == current_user.id,
-                    Score.gamemode == score_record.gamemode,
-                )
+                select(Score.pinned_order)
+                .where(Score.user_id == user_id, Score.gamemode == score_record.gamemode, Score.pinned_order > 0)
+                .order_by(col(Score.pinned_order).desc())
+                .limit(1)
+                .with_for_update()
             )
         ).first()
         or 0
     ) + 1
     score_record.pinned_order = next_order
-    await user_cache_service.invalidate_user_scores_cache(user_id, score_record.gamemode)
+    gamemode = score_record.gamemode
     await db.commit()
+    await user_cache_service.invalidate_user_scores_cache(user_id, gamemode)
 
 
 @router.delete(
@@ -1500,8 +1506,11 @@ async def unpin_score(
     """
     # Get user ID immediately to avoid lazy loading issues
     user_id = current_user.id
+    await lock_user(db, user_id)
 
-    score_record = (await db.exec(select(Score).where(Score.id == score_id, Score.user_id == user_id))).first()
+    score_record = (
+        await db.exec(select(Score).where(Score.id == score_id, Score.user_id == user_id).with_for_update())
+    ).first()
     if not score_record:
         raise RequestError(ErrorType.SCORE_NOT_FOUND)
 
@@ -1509,18 +1518,21 @@ async def unpin_score(
         return
     changed_score = (
         await db.exec(
-            select(Score).where(
+            select(Score)
+            .where(
                 Score.user_id == user_id,
                 Score.pinned_order > score_record.pinned_order,
                 Score.gamemode == score_record.gamemode,
             )
+            .with_for_update()
         )
     ).all()
     for s in changed_score:
         s.pinned_order -= 1
     score_record.pinned_order = 0
-    await user_cache_service.invalidate_user_scores_cache(user_id, score_record.gamemode)
+    gamemode = score_record.gamemode
     await db.commit()
+    await user_cache_service.invalidate_user_scores_cache(user_id, gamemode)
 
 
 @router.post(
@@ -1555,8 +1567,11 @@ async def reorder_score_pin(
     """
     # Get user ID immediately to avoid lazy loading issues
     user_id = current_user.id
+    await lock_user(db, user_id)
 
-    score_record = (await db.exec(select(Score).where(Score.id == score_id, Score.user_id == user_id))).first()
+    score_record = (
+        await db.exec(select(Score).where(Score.id == score_id, Score.user_id == user_id).with_for_update())
+    ).first()
     if not score_record:
         raise RequestError(ErrorType.SCORE_NOT_FOUND)
 
@@ -1577,47 +1592,26 @@ async def reorder_score_pin(
                 Score.pinned_order > 0,
                 Score.gamemode == score_record.gamemode,
             )
-            .order_by(col(Score.pinned_order))
+            .order_by(col(Score.pinned_order), col(Score.id))
+            .with_for_update()
         )
     ).all()
 
-    target_order = None
-    reference_score_id = after_score_id or before_score_id
+    reference_score_id = after_score_id if after_score_id is not None else before_score_id
+    if reference_score_id == score_id:
+        return
 
     reference_score = next((s for s in all_pinned_scores if s.id == reference_score_id), None)
     if not reference_score:
         detail = "After score not found" if after_score_id else "Before score not found"
         raise RequestError(ErrorType.SCORE_NOT_FOUND, {"error": detail})
 
-    target_order = reference_score.pinned_order + 1 if after_score_id else reference_score.pinned_order
+    ordered_scores = [score for score in all_pinned_scores if score.id != score_id]
+    reference_index = ordered_scores.index(reference_score)
+    ordered_scores.insert(reference_index + (after_score_id is not None), score_record)
+    for order, score in enumerate(ordered_scores, start=1):
+        score.pinned_order = order
 
-    current_order = score_record.pinned_order
-
-    if current_order == target_order:
-        return
-
-    updates = []
-
-    if current_order < target_order:
-        for s in all_pinned_scores:
-            if current_order < s.pinned_order <= target_order and s.id != score_id:
-                updates.append((s.id, s.pinned_order - 1))
-        if after_score_id:
-            final_target = target_order - 1 if target_order > current_order else target_order
-        else:
-            final_target = target_order
-    else:
-        for s in all_pinned_scores:
-            if target_order <= s.pinned_order < current_order and s.id != score_id:
-                updates.append((s.id, s.pinned_order + 1))
-        final_target = target_order
-
-    for score_id, new_order in updates:
-        await db.exec(select(Score).where(Score.id == score_id))
-        score_to_update = (await db.exec(select(Score).where(Score.id == score_id))).first()
-        if score_to_update:
-            score_to_update.pinned_order = new_order
-
-    score_record.pinned_order = final_target
-    await user_cache_service.invalidate_user_scores_cache(user_id, score_record.gamemode)
+    gamemode = score_record.gamemode
     await db.commit()
+    await user_cache_service.invalidate_user_scores_cache(user_id, gamemode)
