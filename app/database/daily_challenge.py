@@ -65,13 +65,14 @@ class DailyChallengeStatsResp(DailyChallengeStatsBase):
         return stats
 
 
-async def process_daily_challenge_score(session: AsyncSession, user_id: int, room_id: int):
+async def process_daily_challenge_score(session: AsyncSession, user_id: int, room_id: int, playlist_id: int):
     """Update daily challenge statistics for a user after a score submission.
 
     Args:
         session: Database session.
         user_id: The ID of the user who submitted the score.
         room_id: The ID of the room where the score was submitted.
+        playlist_id: The actual playlist item ID.
     """
     from .playlist_best_score import PlaylistBestScore
 
@@ -81,7 +82,7 @@ async def process_daily_challenge_score(session: AsyncSession, user_id: int, roo
             .where(
                 PlaylistBestScore.user_id == user_id,
                 PlaylistBestScore.room_id == room_id,
-                PlaylistBestScore.playlist_id == 0,
+                PlaylistBestScore.playlist_id == playlist_id,
             )
             .with_for_update()
             .execution_options(populate_existing=True)
@@ -94,19 +95,16 @@ async def process_daily_challenge_score(session: AsyncSession, user_id: int, roo
         stats = DailyChallengeStats(user_id=user_id)
         session.add(stats)
 
-    stats.playcount += 1
     now = utcnow()
-    if stats.last_update is None:
-        stats.daily_streak_best = 1
-        stats.daily_streak_current = 1
-    elif stats.last_update.replace(tzinfo=UTC).date() == now.date() - timedelta(days=1):
+    last_day = stats.last_day_streak.replace(tzinfo=UTC).date() if stats.last_day_streak else None
+    if last_day == now.date():
+        return
+    stats.playcount += 1
+    if last_day == now.date() - timedelta(days=1):
         stats.daily_streak_current += 1
-        if stats.daily_streak_current > stats.daily_streak_best:
-            stats.daily_streak_best = stats.daily_streak_current
-    elif stats.last_update.replace(tzinfo=UTC).date() == now.date():
-        stats.playcount -= 1
     else:
         stats.daily_streak_current = 1
+    stats.daily_streak_best = max(stats.daily_streak_current, stats.daily_streak_best)
     if stats.last_weekly_streak is None:
         stats.weekly_streak_current = 1
         stats.weekly_streak_best = 1

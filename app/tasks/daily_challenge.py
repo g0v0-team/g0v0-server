@@ -20,7 +20,7 @@ from app.dependencies.scheduler import get_scheduler
 from app.helpers import are_same_weeks, utcnow
 from app.log import logger
 from app.models.mods import APIMod, get_available_mods
-from app.models.room import RoomCategory
+from app.models.room import RoomCategory, RoomSource
 from app.service.room import create_playlist_room
 
 from sqlmodel import col, select
@@ -53,7 +53,6 @@ async def create_daily_challenge_room(
             host_id=BANCHOBOT_ID,
             playlist=[
                 Playlist(
-                    id=0,
                     room_id=0,
                     owner_id=BANCHOBOT_ID,
                     ruleset_id=ruleset_id,
@@ -86,6 +85,8 @@ async def daily_challenge_job() -> None:
             await session.exec(
                 select(Room).where(
                     Room.category == RoomCategory.DAILY_CHALLENGE,
+                    Room.host_id == BANCHOBOT_ID,
+                    Room.source == RoomSource.LAZER,
                     col(Room.ends_at) > utcnow(),
                 )
             )
@@ -157,42 +158,59 @@ async def process_daily_challenge_top() -> None:
         logger.info("Daily challenge top processing started for {}", now.date())
         room = (
             await session.exec(
-                select(Room).where(
+                select(Room)
+                .where(
                     Room.category == RoomCategory.DAILY_CHALLENGE,
+                    Room.host_id == BANCHOBOT_ID,
+                    Room.source == RoomSource.LAZER,
                     col(Room.ends_at) > now - timedelta(days=1),
                     col(Room.ends_at) < now,
                 )
+                .order_by(col(Room.ends_at).desc(), col(Room.id).desc())
             )
         ).first()
-        participated_users: list[int] = []
-        if room is not None:
-            logger.info("Found previous day room {} for processing", room.id)
-            scores = (
-                await session.exec(
-                    select(PlaylistBestScore)
-                    .where(
-                        PlaylistBestScore.room_id == room.id,
-                        PlaylistBestScore.playlist_id == 0,
-                        col(PlaylistBestScore.score).has(col(Score.passed).is_(True)),
-                    )
-                    .order_by(col(PlaylistBestScore.total_score).desc())
+        if room is None:
+            return
+        playlist_id = (
+            await session.exec(
+                select(Playlist.id)
+                .where(Playlist.room_id == room.id)
+                .order_by(col(Playlist.playlist_order), col(Playlist.id))
+                .limit(1)
+            )
+        ).first()
+        if playlist_id is None:
+            logger.warning("Cannot settle daily challenge room {} without a playlist item", room.id)
+            return
+
+        logger.info("Found previous day room {} for processing", room.id)
+        scores = (
+            await session.exec(
+                select(PlaylistBestScore)
+                .where(
+                    PlaylistBestScore.room_id == room.id,
+                    PlaylistBestScore.playlist_id == playlist_id,
+                    col(PlaylistBestScore.score).has(col(Score.passed).is_(True)),
                 )
-            ).all()
-            total_score_count = len(scores)
-            logger.info("Processing {} scores for room {}", total_score_count, room.id)
-            for i, score in enumerate(scores):
-                stats = await session.get(DailyChallengeStats, score.user_id)
-                if stats is None:
-                    continue
-                if stats.last_update is None or stats.last_update.replace(tzinfo=UTC).date() != now.date():
-                    if total_score_count < 10 or ceil((i + 1) / total_score_count) <= 0.1:
-                        stats.top_10p_placements += 1
-                    if total_score_count < 2 or ceil((i + 1) / total_score_count) <= 0.5:
-                        stats.top_50p_placements += 1
-                participated_users.append(score.user_id)
-                stats.last_update = now
-            await session.commit()
-            logger.info("Processed {} participating users for {}", len(participated_users), now.date())
+                .order_by(col(PlaylistBestScore.total_score).desc(), col(PlaylistBestScore.score_id))
+            )
+        ).all()
+        total_score_count = len(scores)
+        logger.info("Processing {} scores for room {}", total_score_count, room.id)
+        participated_users: list[int] = []
+        for i, score in enumerate(scores):
+            stats = await session.get(DailyChallengeStats, score.user_id)
+            if stats is None:
+                continue
+            if stats.last_update is None or stats.last_update.replace(tzinfo=UTC).date() != now.date():
+                if i < ceil(total_score_count / 10):
+                    stats.top_10p_placements += 1
+                if i < ceil(total_score_count / 2):
+                    stats.top_50p_placements += 1
+            participated_users.append(score.user_id)
+            stats.last_update = now
+        await session.commit()
+        logger.info("Processed {} participating users for {}", len(participated_users), now.date())
 
         user_ids = (await session.exec(select(User.id).where(col(User.id).not_in(participated_users)))).all()
         reset_count = 0

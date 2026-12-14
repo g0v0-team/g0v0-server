@@ -116,9 +116,9 @@ async def lifespan(app: FastAPI):
     await create_rx_statistics()
     await create_custom_ruleset_statistics()
     await calculate_user_rank(True)
+    await create_banchobot()
     await daily_challenge_job()
     await process_daily_challenge_top()
-    await create_banchobot()
 
     # services
     startup_logger.info("Starting background services")

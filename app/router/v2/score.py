@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from app.calculating import clamp
 from app.config import settings
-from app.const import NEW_SCORE_FORMAT_VER
+from app.const import BANCHOBOT_ID, NEW_SCORE_FORMAT_VER
 from app.database import (
     Beatmap,
     Playlist,
@@ -64,7 +64,7 @@ from app.models.events.score import (
     SoloScoreSubmittedEvent,
 )
 from app.models.playlist import WinCondition
-from app.models.room import RoomCategory
+from app.models.room import RoomCategory, RoomSource
 from app.models.score import (
     GameMode,
     LeaderboardType,
@@ -286,8 +286,13 @@ async def submit_score(
         if room_id is not None and playlist_id is not None and room is not None:
             is_realtime = room.category == RoomCategory.REALTIME
             await process_playlist_best_score(room_id, playlist_id, user_id, score, is_realtime, db)
-            if room.category == RoomCategory.DAILY_CHALLENGE and score.passed and playlist_id == 0:
-                await process_daily_challenge_score(db, user_id, room_id)
+            if (
+                room.category == RoomCategory.DAILY_CHALLENGE
+                and room.host_id == BANCHOBOT_ID
+                and room.source == RoomSource.LAZER
+                and score.passed
+            ):
+                await process_daily_challenge_score(db, user_id, room_id, playlist_id)
             await ItemAttemptsCount.get_or_create(room_id, user_id, db, include_failed=is_realtime)
 
     resp = await ScoreModel.transform(
