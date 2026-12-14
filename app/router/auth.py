@@ -528,7 +528,7 @@ async def oauth_token(
             )
         now = utcnow()
         access_token = create_access_token(
-            data={"sub": str(token_record.user_id)},
+            data={"sub": str(token_record.user_id)} if token_record.user_id is not None else {},
             expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
         )
         new_refresh_token = generate_refresh_token()
@@ -641,10 +641,12 @@ async def oauth_token(
 
         # Generate tokens
         access_token_expires = timedelta(minutes=settings.access_token_expire_minutes)
-        access_token = create_access_token(data={"sub": "3"}, expires_delta=access_token_expires)
+        user_id = client.owner_id if "delegate" in scopes_set else None
+        access_token = create_access_token(
+            data={"sub": str(user_id)} if user_id is not None else {}, expires_delta=access_token_expires
+        )
         refresh_token_str = generate_refresh_token()
 
-        user_id = client.owner_id if "delegate" in scopes_set else None
         token = await store_token(
             db,
             user_id,
