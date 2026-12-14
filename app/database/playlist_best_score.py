@@ -5,6 +5,8 @@ This module tracks users' best scores on playlist items in multiplayer rooms.
 
 from typing import TYPE_CHECKING
 
+from app.models.playlist import WinCondition
+
 from .user import User
 
 from sqlalchemy.orm import Mapped
@@ -92,6 +94,7 @@ async def get_position(
     session: AsyncSession,
     *,
     passing_only: bool = False,
+    win_condition: WinCondition | None = None,
 ) -> int:
     """Get the leaderboard position of a score.
 
@@ -101,12 +104,18 @@ async def get_position(
         score_id: The score ID.
         session: Database session.
         passing_only: Exclude failed scores from the ranking.
+        win_condition: The playlist's leaderboard sort criterion.
 
     Returns:
         The position (1-indexed) of the score on the leaderboard.
     """
     from .score import Score
 
+    order = {
+        WinCondition.ACCURACY: col(Score.accuracy),
+        WinCondition.COMBO: col(Score.max_combo),
+        WinCondition.PP: col(Score.pp),
+    }.get(win_condition or WinCondition.SCORE, col(PlaylistBestScore.total_score))
     rownum = (
         func.row_number()
         .over(
@@ -114,16 +123,18 @@ async def get_position(
                 col(PlaylistBestScore.playlist_id),
                 col(PlaylistBestScore.room_id),
             ),
-            order_by=col(PlaylistBestScore.total_score).desc(),
+            order_by=(order.desc(), col(PlaylistBestScore.score_id)),
         )
         .label("row_number")
     )
     subq = (
         select(PlaylistBestScore, rownum)
+        .join(Score, col(PlaylistBestScore.score_id) == Score.id)
         .where(
             PlaylistBestScore.playlist_id == playlist_id,
             PlaylistBestScore.room_id == room_id,
-            col(PlaylistBestScore.score).has(col(Score.passed).is_(True)) if passing_only else True,
+            col(Score.passed).is_(True) if passing_only else True,
+            ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
         )
         .subquery()
     )

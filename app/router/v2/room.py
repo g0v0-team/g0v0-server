@@ -474,7 +474,7 @@ async def get_room_leaderboard(
     aggs = await db.exec(
         select(ItemAttemptsCount)
         .where(ItemAttemptsCount.room_id == room_id)
-        .order_by(col(ItemAttemptsCount.total_score).desc())
+        .order_by(col(ItemAttemptsCount.total_score).desc(), col(ItemAttemptsCount.user_id))
     )
     aggs_resp = []
     user_agg = None

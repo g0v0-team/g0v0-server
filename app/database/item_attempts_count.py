@@ -91,12 +91,12 @@ class ItemAttemptsCount(AsyncAttrs, ItemAttemptsCountModel, table=True):
             func.row_number()
             .over(
                 partition_by=col(ItemAttemptsCount.room_id),
-                order_by=col(ItemAttemptsCount.total_score).desc(),
+                order_by=(col(ItemAttemptsCount.total_score).desc(), col(ItemAttemptsCount.user_id)),
             )
             .label("rn")
         )
         subq = select(ItemAttemptsCount, rownum).subquery()
-        stmt = select(subq.c.rn).where(subq.c.user_id == self.user_id)
+        stmt = select(subq.c.rn).where(subq.c.room_id == self.room_id, subq.c.user_id == self.user_id)
         result = await session.exec(stmt)
         return result.first() or 0
 

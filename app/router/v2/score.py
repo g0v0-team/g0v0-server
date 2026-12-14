@@ -1161,7 +1161,7 @@ async def index_playlist_scores(
                 col(Score.passed).is_(True) if room.category != RoomCategory.REALTIME else True,
                 ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
             )
-            .order_by(sort_case)
+            .order_by(sort_case, col(PlaylistBestScore.score_id))
             .limit(limit + 1)
         )
     ).all()
@@ -1178,7 +1178,12 @@ async def index_playlist_scores(
         ):
             user_score = score
             user_score["position"] = await get_position(
-                room_id, playlist_id, score["id"], session, passing_only=room.category != RoomCategory.REALTIME
+                room_id,
+                playlist_id,
+                score["id"],
+                session,
+                passing_only=room.category != RoomCategory.REALTIME,
+                win_condition=playitem.win_condition,
             )
             break
 
