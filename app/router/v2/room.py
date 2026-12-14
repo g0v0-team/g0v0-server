@@ -32,7 +32,7 @@ from .router import router
 
 from fastapi import Path, Query, Security
 from sqlalchemy.sql.elements import ColumnElement
-from sqlmodel import col, exists, select
+from sqlmodel import col, exists, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 
@@ -558,8 +558,13 @@ async def get_room_events(
     beatmap_ids = set()
 
     event_resps = []
-    first_event_id = 0
-    last_event_id = 0
+    first_event_id, last_event_id = (
+        await db.exec(
+            select(func.min(MultiplayerEvent.id), func.max(MultiplayerEvent.id)).where(
+                MultiplayerEvent.room_id == room_id
+            )
+        )
+    ).one()
 
     current_playlist_item_id = 0
     for event in events:
@@ -588,8 +593,6 @@ async def get_room_events(
             for score in scores:
                 user_ids.add(score.user_id)
                 beatmap_ids.add(score.beatmap_id)
-        first_event_id = min(first_event_id, event.id)
-        last_event_id = max(last_event_id, event.id)
 
     room = (await db.exec(select(Room).where(Room.id == room_id))).first()
     if room is None:
@@ -601,7 +604,7 @@ async def get_room_events(
     users = await db.exec(select(User).where(col(User.id).in_(user_ids)))
     user_resps = [await UserModel.transform(user, includes=["country"]) for user in users]
 
-    beatmaps = await db.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))
+    beatmaps = (await db.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))).all()
     beatmap_resps = [
         await BeatmapModel.transform(
             beatmap,
@@ -609,15 +612,15 @@ async def get_room_events(
         for beatmap in beatmaps
     ]
 
-    beatmapsets = []
+    beatmapsets = {}
     for beatmap in beatmaps:
         if beatmap.beatmapset_id not in beatmapsets:
-            beatmapsets.append(beatmap.beatmapset)
+            beatmapsets[beatmap.beatmapset_id] = await beatmap.awaitable_attrs.beatmapset
     beatmapset_resps = [
         await BeatmapsetModel.transform(
             beatmapset,
         )
-        for beatmapset in beatmapsets
+        for beatmapset in beatmapsets.values()
     ]
 
     playlist_items_resps = [
@@ -629,8 +632,8 @@ async def get_room_events(
         "beatmapsets": beatmapset_resps,
         "current_playlist_item_id": current_playlist_item_id,
         "events": event_resps,
-        "first_event_id": first_event_id,
-        "last_event_id": last_event_id,
+        "first_event_id": first_event_id or 0,
+        "last_event_id": last_event_id or 0,
         "playlist_items": playlist_items_resps,
         "room": room_resp,
         "user": user_resps,
