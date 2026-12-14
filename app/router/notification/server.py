@@ -35,7 +35,7 @@ from app.service.verification_service import LoginSessionService, SessionStatus
 from fastapi import APIRouter, Depends, Header, Query, WebSocket, WebSocketDisconnect
 from fastapi.security import SecurityScopes
 from fastapi.websockets import WebSocketState
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = log("NotificationServer")
@@ -362,6 +362,41 @@ class ChatServer:
 
             logger.info(f"User {user_id} leaving channel {channel_id} (type: {db_channel.type.value})")
             await self.leave_channel(user, db_channel)
+
+    @staticmethod
+    def pm_target_id(channel: ChatChannel, user_id: int) -> int | None:
+        prefix, separator, participants = channel.channel_name.partition("_")
+        parts = participants.split("_")
+        if prefix != "pm" or not separator or len(parts) != 2:
+            return None
+        try:
+            first, second = map(int, parts)
+        except ValueError:
+            return None
+        if user_id == first:
+            return second
+        if user_id == second:
+            return first
+        return None
+
+    async def can_access_channel(self, session: AsyncSession, channel: ChatChannel, user_id: int) -> bool:
+        if channel.type == ChannelType.PM:
+            return self.pm_target_id(channel, user_id) is not None
+        if channel.type == ChannelType.MULTIPLAYER:
+            from app.database.room import Room
+            from app.database.room_participated_user import RoomParticipatedUser
+
+            participant = await session.exec(
+                select(RoomParticipatedUser.user_id)
+                .join(Room, col(Room.id) == RoomParticipatedUser.room_id)
+                .where(
+                    Room.channel_id == channel.channel_id,
+                    RoomParticipatedUser.user_id == user_id,
+                    col(RoomParticipatedUser.left_at).is_(None),
+                )
+            )
+            return participant.first() is not None
+        return await self.is_user_in_channel(channel.channel_id, user_id)
 
     async def is_user_in_channel(self, channel_id: int, user_id: int) -> bool:
         """Check if a user is in a channel.

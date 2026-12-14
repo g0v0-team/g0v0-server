@@ -137,6 +137,10 @@ async def join_channel(
 
     if db_channel is None:
         raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
+    if db_channel.type != ChannelType.PUBLIC and not await server.can_access_channel(
+        session, db_channel, current_user.id
+    ):
+        raise RequestError(ErrorType.YOU_ARE_NOT_IN_CHANNEL)
     return await server.join_channel(current_user, db_channel)
 
 
@@ -254,6 +258,11 @@ async def get_channel(
 
     if db_channel is None:
         raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
+
+    if db_channel.type != ChannelType.PUBLIC and not await server.can_access_channel(
+        session, db_channel, current_user.id
+    ):
+        raise RequestError(ErrorType.YOU_ARE_NOT_IN_CHANNEL)
 
     # Extract needed attributes immediately
     channel_type = db_channel.type
