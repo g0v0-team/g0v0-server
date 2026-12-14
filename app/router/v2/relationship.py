@@ -10,6 +10,7 @@ from app.database import Relationship, RelationshipType, User
 from app.database.relationship import RelationshipModel
 from app.database.user import UserModel
 from app.dependencies.api_version import APIVersion
+from app.dependencies.cache import UserCacheService
 from app.dependencies.database import Database
 from app.dependencies.user import ClientUser, get_current_user
 from app.helpers import api_doc
@@ -112,6 +113,7 @@ async def add_relationship(
     request: Request,
     target: Annotated[int, Query(description="Target user ID")],
     current_user: ClientUser,
+    cache_service: UserCacheService,
 ):
     """Add or update a relationship with a target user.
 
@@ -120,6 +122,7 @@ async def add_relationship(
         request: The FastAPI request object.
         target: Target user ID.
         current_user: The authenticated user.
+        cache_service: User cache service dependency.
 
     Returns:
         dict: The created/updated relationship (for friends).
@@ -174,6 +177,10 @@ async def add_relationship(
     current_gamemode = current_user.playmode
     relationship_type_value = relationship_type.value
     await db.commit()
+    # follower_count 存在用户资料缓存里，关系一变就必须让双方的缓存失效，
+    # 否则对方的资料页要等缓存过期（默认 300s）才会更新关注数。
+    await cache_service.invalidate_user_cache(target)
+    await cache_service.invalidate_user_cache(current_user_id)
     hub.emit(
         UserRelationshipChangedEvent(
             user_id=current_user_id,
@@ -217,6 +224,7 @@ async def delete_relationship(
     request: Request,
     target: Annotated[int, Path(..., description="Target user ID")],
     current_user: ClientUser,
+    cache_service: UserCacheService,
 ) -> None:
     """Delete a relationship with a target user.
 
@@ -225,6 +233,7 @@ async def delete_relationship(
         request: The FastAPI request object.
         target: Target user ID.
         current_user: The authenticated user.
+        cache_service: User cache service dependency.
 
     Raises:
         RequestError: If user is restricted, target not found, relationship not found,
@@ -254,6 +263,9 @@ async def delete_relationship(
     relationship_type_value = relationship_type.value
     await db.delete(relationship)
     await db.commit()
+    # 取关/解封同样会改变双方的 follower_count，需要立刻失效资料缓存
+    await cache_service.invalidate_user_cache(target)
+    await cache_service.invalidate_user_cache(current_user_id)
     hub.emit(
         UserRelationshipChangedEvent(
             user_id=current_user_id,

@@ -244,11 +244,12 @@ class UserCacheService:
             logger.error(f"Error caching user beatmapsets: {e}")
 
     async def invalidate_user_cache(self, user_id: int):
-        """Invalidate user cache."""
+        """Invalidate user info cache."""
         try:
             # Delete user info cache
-            pattern = f"user:{user_id}:ruleset:*"
-            keys = await self.redis.keys(pattern)
+            keys = await self.redis.keys(f"user:{user_id}:ruleset:*")
+            if await self.redis.exists(f"user:{user_id}"):
+                keys.append(f"user:{user_id}")
             if keys:
                 await self.redis.delete(*keys)
                 logger.info(f"Invalidated {len(keys)} cache entries for user {user_id}")
