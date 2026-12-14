@@ -179,12 +179,11 @@ class GameMode(StrEnum):
 
     @classmethod
     def parse(cls, v: str | int) -> "GameMode | None":
-        if isinstance(v, int) or v.isdigit():
-            return cls.from_int_extra(int(v))
-        v = v.upper()
         try:
-            return cls[v]
-        except ValueError:
+            if isinstance(v, int) or v.isdigit():
+                return cls.from_int_extra(int(v))
+            return cls[v.upper()]
+        except (KeyError, ValueError):
             return None
 
 
