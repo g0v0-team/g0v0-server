@@ -138,7 +138,7 @@ class IPCClient:
         server: str,
         name: str,
         data: dict[str, Any],
-    ) -> None:
+    ) -> int:
         """Send an IPC message to the appropriate Redis channel.
 
         Args:
@@ -148,7 +148,7 @@ class IPCClient:
         """
         channel = CHANNEL_NAME.format(server=server)
         message = IPCMessage(type=IPCMessageType.NOTICE, name=name, data=data, source_server=SERVER_IDENTIFIER)
-        await self.redis_client.publish(channel, message.model_dump_json())
+        return await self.redis_client.publish(channel, message.model_dump_json())
 
     async def send_request(
         self,

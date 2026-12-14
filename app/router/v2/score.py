@@ -18,11 +18,11 @@ from app.database import (
     Playlist,
     Room,
     Score,
+    ScoreProcessingJob,
     ScoreToken,
     ScoreTokenResp,
     User,
 )
-from app.database.achievement import process_achievements
 from app.database.counts import ReplayWatchedCount
 from app.database.daily_challenge import process_daily_challenge_score
 from app.database.item_attempts_count import ItemAttemptsCount
@@ -40,25 +40,22 @@ from app.database.score import (
     get_leaderboard,
     get_score_position_by_id,
     process_score,
-    process_user,
 )
 from app.dependencies.api_version import APIVersion
 from app.dependencies.cache import UserCacheService
 from app.dependencies.client_verification import ClientVerificationService
-from app.dependencies.database import Database, Redis, get_redis, with_db
+from app.dependencies.database import Database, Redis, get_redis
 from app.dependencies.fetcher import Fetcher, get_fetcher
 from app.dependencies.rate_limit import create_rate_limiter
 from app.dependencies.storage import StorageService
 from app.dependencies.user import ClientUser, get_optional_user
 from app.helpers import api_doc, utcnow
 from app.log import log
-from app.models.beatmap import BeatmapRankStatus
 from app.models.error import ErrorType, RequestError
 from app.models.events.score import (
     MultiplayerScoreCreatedEvent,
     MultiplayerScoreSubmittedEvent,
     ReplayDownloadedEvent,
-    ScoreProcessedEvent,
     ScoreType,
     SoloScoreCreatedEvent,
     SoloScoreSubmittedEvent,
@@ -72,9 +69,8 @@ from app.models.score import (
     SoloScoreSubmissionInfo,
 )
 from app.plugins import hub
-from app.service.user_cache_service import refresh_user_cache_background
+from app.service.score_processing import process_score_job
 from app.service.verification_service import lock_user
-from app.v2_ipc import get_ipc_client
 
 from .router import router
 
@@ -111,76 +107,6 @@ SCORE_DETAIL_INCLUDES = [
 ]
 
 
-async def _process_user_achievement(score_id: int):
-    """Process achievements for a submitted score.
-
-    Args:
-        score_id: The score ID to process achievements for.
-    """
-    async with with_db() as session:
-        if settings.enable_v2_ipc:
-            await process_achievements(session, score_id, v2_ipc=get_ipc_client())
-        else:
-            await process_achievements(session, score_id, redis=get_redis())
-
-
-async def _process_user(score_id: int, user_id: int, redis: Redis, fetcher: Fetcher):
-    """Process user statistics after score submission.
-
-    Args:
-        score_id: The submitted score ID.
-        user_id: The user ID who submitted the score.
-        redis: Redis connection.
-        fetcher: Fetcher service for external data.
-    """
-    async with with_db() as session:
-        user = await session.get(User, user_id)
-        if not user:
-            logger.warning(
-                "User {user_id} not found when processing score {score_id}", user_id=user_id, score_id=score_id
-            )
-            return
-        score = await session.get(Score, score_id)
-        if not score:
-            logger.warning(
-                "Score {score_id} not found when processing user {user_id}", score_id=score_id, user_id=user_id
-            )
-            return
-        gamemode = score.gamemode
-        score_token = (await session.exec(select(ScoreToken.id).where(ScoreToken.score_id == score_id))).first()
-        if not score_token:
-            logger.warning(
-                "ScoreToken for score {score_id} not found when processing user {user_id}",
-                score_id=score_id,
-                user_id=user_id,
-            )
-            return
-        beatmap = (
-            await session.exec(
-                select(Beatmap.total_length, Beatmap.beatmap_status).where(Beatmap.id == score.beatmap_id)
-            )
-        ).first()
-        if not beatmap:
-            logger.warning(
-                "Beatmap {beatmap_id} not found when processing user {user_id} for score {score_id}",
-                beatmap_id=score.beatmap_id,
-                user_id=user_id,
-                score_id=score_id,
-            )
-            return
-        await process_user(session, redis, fetcher, user, score, score_token, beatmap[0], BeatmapRankStatus(beatmap[1]))
-        await refresh_user_cache_background(redis, user_id, gamemode)
-
-        if settings.enable_v2_ipc:
-            await get_ipc_client().send_notice("realtime", "score_processed", {"score_id": score_id})
-        else:
-            await redis.publish("osu-channel:score:processed", f'{{"ScoreId": {score_id}}}')
-
-        # refresh score
-        await session.refresh(score)
-        hub.emit(ScoreProcessedEvent(score=score.to_score_data()))
-
-
 async def submit_score(
     background_task: BackgroundTasks,
     info: SoloScoreSubmissionInfo,
@@ -188,7 +114,6 @@ async def submit_score(
     current_user: User,
     db: AsyncSession,
     redis: Redis,
-    fetcher: Fetcher,
     *,
     room_id: int | None = None,
     playlist_id: int | None = None,
@@ -203,7 +128,6 @@ async def submit_score(
         current_user: The authenticated user.
         db: Database session.
         redis: Redis connection.
-        fetcher: Fetcher service for external data.
         room_id: Required room for a playlist submission, if any.
         playlist_id: Required playlist item for a playlist submission, if any.
         beatmap_id: Required path beatmap for a solo submission, if any.
@@ -283,6 +207,8 @@ async def submit_score(
             session=db,
         )
         score_token.score_id = score.id
+        db.add(ScoreProcessingJob(score_id=score.id, stage="statistics"))
+        db.add(ScoreProcessingJob(score_id=score.id, stage="achievements"))
         if room_id is not None and playlist_id is not None and room is not None:
             is_realtime = room.category == RoomCategory.REALTIME
             await process_playlist_best_score(room_id, playlist_id, user_id, score, is_realtime, db)
@@ -313,8 +239,9 @@ async def submit_score(
             background_task.add_task(_decrement_playlist_gameplay_players, redis, room_id)
         else:
             hub.emit(SoloScoreSubmittedEvent(submission_info=info, user_id=user_id))
-        background_task.add_task(_process_user_achievement, resp["id"])
-        background_task.add_task(_process_user, resp["id"], user_id, redis, fetcher)
+        background_task.add_task(process_score_job, resp["id"], "statistics")
+        background_task.add_task(process_score_job, resp["id"], "notification")
+        background_task.add_task(process_score_job, resp["id"], "achievements")
     return resp
 
 
@@ -919,7 +846,6 @@ async def submit_solo_score(
     info: Annotated[SoloScoreSubmissionInfo, Body(description="Score submission information")],
     current_user: ClientUser,
     redis: Redis,
-    fetcher: Fetcher,
 ):
     """Submit a solo score.
 
@@ -931,12 +857,11 @@ async def submit_solo_score(
         info: Score submission information.
         current_user: The authenticated client user.
         redis: Redis connection.
-        fetcher: Fetcher service.
 
     Returns:
         dict: The submitted score.
     """
-    return await submit_score(background_task, info, token, current_user, db, redis, fetcher, beatmap_id=beatmap_id)
+    return await submit_score(background_task, info, token, current_user, db, redis, beatmap_id=beatmap_id)
 
 
 @router.post(
@@ -1102,7 +1027,6 @@ async def submit_playlist_score(
     info: SoloScoreSubmissionInfo,
     current_user: ClientUser,
     redis: Redis,
-    fetcher: Fetcher,
 ):
     """Submit a playlist score.
 
@@ -1115,7 +1039,6 @@ async def submit_playlist_score(
         info: Score submission information.
         current_user: The authenticated client user.
         redis: Redis connection.
-        fetcher: Fetcher service.
 
     Returns:
         dict: The submitted score.
@@ -1136,7 +1059,6 @@ async def submit_playlist_score(
         current_user,
         session,
         redis,
-        fetcher,
         room_id=room_id,
         playlist_id=playlist_id,
     )

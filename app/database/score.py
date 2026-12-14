@@ -5,7 +5,7 @@ scores, with support for PP calculations, leaderboards, and transformations.
 """
 
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import datetime
 import json
 import math
 import sys
@@ -23,7 +23,6 @@ from app.calculating import (
 from app.calculating.osu import calculate_accuracy, calculate_rank
 from app.config import settings
 from app.const import NEW_SCORE_FORMAT_VER
-from app.dependencies.database import get_redis
 from app.helpers import utcnow
 from app.log import log
 from app.models.beatmap import BeatmapRankStatus
@@ -69,7 +68,7 @@ from pydantic import BaseModel, field_serializer, field_validator
 from redis.asyncio import Redis
 from sqlalchemy import Boolean, Column, DateTime, Index, Integer, TextClause, exists
 from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import Mapped, aliased, joinedload
+from sqlalchemy.orm import Mapped, aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import JSON, BigInteger, Field, ForeignKey, Relationship, SQLModel, col, func, select, text, true
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1241,9 +1240,7 @@ async def _process_score_pp(score: "Score", session: AsyncSession, redis: Redis,
         return
     pp, successed = await pre_fetch_and_calculate_pp(score, session, redis, fetcher)
     if not successed:
-        await redis.rpush("score:need_recalculate", score.id)
-        logger.warning("Queued score {score_id} for PP recalculation", score_id=score.id)
-        return
+        raise RuntimeError(f"Could not fetch beatmap data to calculate PP for score {score.id}")
     score.pp = pp
     logger.info("Calculated PP for score {score_id} | pp={pp:.2f}", score_id=score.id, pp=pp)
     user_id = score.user_id
@@ -1370,10 +1367,8 @@ async def _process_score_events(score: "Score", session: AsyncSession):
 
 async def _process_statistics(
     session: AsyncSession,
-    redis: Redis,
     user: User,
     score: "Score",
-    score_token: int,
     beatmap_length: int,
     beatmap_status: BeatmapRankStatus,
 ):
@@ -1393,17 +1388,18 @@ async def _process_statistics(
         mod_id=previous_score_best_mod.score_id if previous_score_best_mod else None,
     )
     add_to_db = False
+    played_on = score.ended_at.date()
     mouthly_playcount = (
         await session.exec(
             select(MonthlyPlaycounts).where(
                 MonthlyPlaycounts.user_id == user.id,
-                MonthlyPlaycounts.year == date.today().year,
-                MonthlyPlaycounts.month == date.today().month,
+                MonthlyPlaycounts.year == played_on.year,
+                MonthlyPlaycounts.month == played_on.month,
             )
         )
     ).first()
     if mouthly_playcount is None:
-        mouthly_playcount = MonthlyPlaycounts(user_id=user.id, year=date.today().year, month=date.today().month)
+        mouthly_playcount = MonthlyPlaycounts(user_id=user.id, year=played_on.year, month=played_on.month)
         add_to_db = True
     statistics = None
     for i in await user.awaitable_attrs.statistics:
@@ -1516,8 +1512,6 @@ async def _process_statistics(
 
     playtime, is_valid = calculate_playtime(score, beatmap_length)
     if is_valid:
-        redis = get_redis()
-        await redis.xadd(f"score:existed_time:{score_token}", {"time": playtime})
         statistics.play_count += 1
         mouthly_playcount.count += 1
         statistics.play_time += playtime
@@ -1605,7 +1599,6 @@ async def process_user(
     fetcher: "Fetcher",
     user: User,
     score: "Score",
-    score_token: int,
     beatmap_length: int,
     beatmap_status: BeatmapRankStatus,
 ):
@@ -1617,7 +1610,6 @@ async def process_user(
         fetcher: An object responsible for fetching external data, such as beatmap information or PP calculations.
         user: The user whose score is being processed.
         score: The score that was submitted and needs to be processed.
-        score_token: The token associated with the score submission, containing metadata about the submission.
         beatmap_length: The original length of the beatmap in seconds, used for calculating playtime and validity.
         beatmap_status: The ranking status of the beatmap, used to determine if PP and leaderboard updates should be applied.
     """  # noqa: E501
@@ -1630,31 +1622,19 @@ async def process_user(
         beatmap_id=score.beatmap_id,
     )
     await _process_score_pp(score, session, redis, fetcher)
-    await session.commit()
-    await session.refresh(score)
-    await session.refresh(user)
+    await session.flush()
 
     await _process_statistics(
         session,
-        redis,
         user,
         score,
-        score_token,
         beatmap_length,
         beatmap_status,
     )
     score.processed = True
-    await session.commit()
-
-    score_ = (await session.exec(select(Score).where(Score.id == score_id).options(joinedload(Score.beatmap)))).first()
-    if score_ is None:
-        logger.warning(
-            "Score {score_id} disappeared after commit, skipping event processing",
-            score_id=score_id,
-        )
-        return
-    await _process_score_events(score_, session)
-    await session.commit()
+    await session.flush()
+    await score.awaitable_attrs.beatmap
+    await _process_score_events(score, session)
     logger.info(
         "Finished processing score {score_id} for user {user_id}",
         score_id=score_id,
