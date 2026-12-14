@@ -135,7 +135,10 @@ async def get_notifications(
     )
     if max_id is not None:
         query = query.where(UserNotification.notification_id < max_id)
-    notifications = (await session.exec(query)).all()
+    page_size = 50
+    notifications = (
+        await session.exec(query.order_by(col(UserNotification.notification_id).desc()).limit(page_size + 1))
+    ).all()
     total_count = (
         await session.exec(
             select(func.count())
@@ -146,12 +149,10 @@ async def get_notifications(
             )
         )
     ).one()
-    unread_count = len(notifications)
-
     return NotificationResp(
-        has_more=unread_count < total_count,
-        notifications=[NotificationItem.from_db(notification) for notification in notifications],
-        unread_count=unread_count,
+        has_more=len(notifications) > page_size,
+        notifications=[NotificationItem.from_db(notification) for notification in notifications[:page_size]],
+        unread_count=total_count,
         notification_endpoint=notification_endpoint,
     )
 
