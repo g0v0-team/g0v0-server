@@ -192,6 +192,7 @@ async def submit_score(
     *,
     room_id: int | None = None,
     playlist_id: int | None = None,
+    beatmap_id: int | None = None,
 ):
     """Submit a score using a score token.
 
@@ -205,6 +206,7 @@ async def submit_score(
         fetcher: Fetcher service for external data.
         room_id: Required room for a playlist submission, if any.
         playlist_id: Required playlist item for a playlist submission, if any.
+        beatmap_id: Required path beatmap for a solo submission, if any.
 
     Returns:
         dict: The submitted score response.
@@ -236,6 +238,8 @@ async def submit_score(
             raise RequestError(ErrorType.SCORE_TOKEN_ROOM_MISMATCH)
     elif score_token.room_id is not None or score_token.playlist_item_id is not None:
         raise RequestError(ErrorType.SCORE_TOKEN_NOT_FOUND)
+    if beatmap_id is not None and beatmap_id != score_token.beatmap_id:
+        raise RequestError(ErrorType.SCORE_TOKEN_NOT_FOUND)
 
     created = score_token.score_id is None
     if score_token.score_id is not None:
@@ -252,6 +256,8 @@ async def submit_score(
         if not score:
             raise RequestError(ErrorType.SCORE_NOT_FOUND)
     else:
+        if info.ruleset_id != int(score_token.ruleset_id):
+            raise RequestError(ErrorType.INVALID_RULESET_ID)
         room = await db.get(Room, room_id) if room_id is not None else None
         if room_id is not None and room is None:
             raise RequestError(ErrorType.ROOM_NOT_FOUND)
@@ -825,7 +831,7 @@ async def create_solo_score(
 
     try:
         gamemode = GameMode.from_int(ruleset_id)
-    except ValueError:
+    except (KeyError, ValueError):
         raise RequestError(ErrorType.INVALID_RULESET_ID)
 
     if not (
@@ -925,7 +931,7 @@ async def submit_solo_score(
     Returns:
         dict: The submitted score.
     """
-    return await submit_score(background_task, info, token, current_user, db, redis, fetcher)
+    return await submit_score(background_task, info, token, current_user, db, redis, fetcher, beatmap_id=beatmap_id)
 
 
 @router.post(
@@ -971,7 +977,7 @@ async def create_playlist_score(
     """
     try:
         gamemode = GameMode.from_int(ruleset_id)
-    except ValueError:
+    except (KeyError, ValueError):
         raise RequestError(ErrorType.INVALID_RULESET_ID)
 
     if not (
