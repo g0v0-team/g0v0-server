@@ -4,6 +4,7 @@ This module provides endpoints for score submission, leaderboards, pinned scores
 replay downloads, and room/playlist score management.
 """
 
+import asyncio
 from datetime import UTC, date
 import sys
 import time
@@ -248,8 +249,11 @@ async def submit_score(
 async def _decrement_playlist_gameplay_players(redis: Redis, room_id: int) -> None:
     try:
         key = f"multiplayer:{room_id}:gameplay:players"
-        if await redis.exists(key):
-            await redis.decr(key)
+        await redis.eval(  # pyright: ignore[reportGeneralTypeIssues]
+            "if tonumber(redis.call('GET', KEYS[1]) or '0') > 0 then return redis.call('DECR', KEYS[1]) end",
+            1,
+            key,
+        )
     except Exception as exc:
         logger.warning(f"Could not update gameplay players for room {room_id}: {exc}")
 
@@ -1252,11 +1256,11 @@ async def show_playlist_score(
     if not room:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
 
-    start_time = time.time()
+    deadline = time.monotonic() + READ_SCORE_TIMEOUT
     score_record = None
     is_playlist = room.category != RoomCategory.REALTIME
     completed = is_playlist
-    while time.time() - start_time < READ_SCORE_TIMEOUT:
+    while time.monotonic() < deadline:
         if score_record is None:
             score_record = (
                 await session.exec(
@@ -1268,10 +1272,19 @@ async def show_playlist_score(
                     )
                 )
             ).first()
-        if completed_players := await redis.get(f"multiplayer:{room_id}:gameplay:players"):
-            completed = completed_players == "0"
+        if not is_playlist:
+            completed_players = await redis.get(f"multiplayer:{room_id}:gameplay:players")
+            try:
+                completed = completed_players is None or int(completed_players) <= 0
+            except ValueError:
+                logger.warning("Ignoring invalid gameplay player count for room {}", room_id)
+                completed = True
         if score_record and completed:
             break
+        # End the read transaction so the next poll sees newly committed rows in MySQL.
+        if score_record is None:
+            await session.rollback()
+        await asyncio.sleep(0.2)
     if not score_record:
         raise RequestError(ErrorType.SCORE_NOT_FOUND)
     includes = [
