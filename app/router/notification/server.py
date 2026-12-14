@@ -5,6 +5,7 @@ real-time chat messaging, channel management, and user presence.
 """
 
 import asyncio
+from datetime import UTC
 from typing import Annotated, overload
 
 from app.const import BANCHOBOT_ID
@@ -421,6 +422,12 @@ class ChatServer:
             users = (await session.exec(select(UserNotification).where(UserNotification.notification_id == id))).all()
             for user_notification in users:
                 data = user_notification.notification.model_dump()
+                # created_at 存的是无时区 UTC，直接下发会被浏览器按本地时间解析；
+                # 与 REST 响应保持一致，补上 UTC 偏移。
+                created_at = user_notification.notification.created_at
+                data["created_at"] = (
+                    created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=UTC)
+                ).isoformat()
                 data["is_read"] = user_notification.is_read
                 data["details"] = user_notification.notification.details
                 await server.send_event(
