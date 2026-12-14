@@ -45,18 +45,18 @@ class ChatSubscriber(RedisSubscriber):
         self.start()
 
     async def on_join_room(self, c: str, s: str):  # noqa: ARG002
-        """Handle room join event."""
-        channel_id, user_id = s.split(":")
-        if self.chat_server is None:
-            return
-        await self.chat_server.join_room_channel(int(channel_id), int(user_id))
+        """Reconcile room membership from the committed state."""
+        await self._reconcile_room(s)
 
     async def on_leave_room(self, c: str, s: str):  # noqa: ARG002
-        """Handle room leave event."""
+        """Reconcile room membership from the committed state."""
+        await self._reconcile_room(s)
+
+    async def _reconcile_room(self, s: str) -> None:
         channel_id, user_id = s.split(":")
         if self.chat_server is None:
             return
-        await self.chat_server.leave_room_channel(int(channel_id), int(user_id))
+        await self.chat_server.reconcile_room_channel(int(channel_id), int(user_id))
 
     async def on_notification(self, c: str, s: str):  # noqa: ARG002
         """Handle notification event."""

@@ -362,11 +362,11 @@ async def add_user_to_room(
         joined = await _participate_room(room_id, user_id, db_room, db)
         await db.commit()
         await db.refresh(db_room)
-        resp = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
+        # Reconcile the chat subscription even if a previous request committed but its publish failed.
         if joined:
-            await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
             hub.emit(RoomUserJoinedEvent(room_id=room_id, user_id=user_id))
-        return resp
+        await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
+        return await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
     else:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
 
@@ -419,14 +419,15 @@ async def remove_user_from_room(
                 .execution_options(populate_existing=True)
             )
         ).first()
-        if participated_user is None or participated_user.left_at is not None:
-            return None
-        participated_user.left_at = utcnow()
-        db_room.participant_count = max(0, db_room.participant_count - 1)
         channel_id = db_room.channel_id
+        left = participated_user is not None and participated_user.left_at is None
+        if participated_user is not None and left:
+            participated_user.left_at = utcnow()
+            db_room.participant_count = max(0, db_room.participant_count - 1)
         await db.commit()
+        if left:
+            hub.emit(RoomUserLeftEvent(room_id=room_id, user_id=user_id))
         await redis.publish("chat:room:left", f"{channel_id}:{user_id}")
-        hub.emit(RoomUserLeftEvent(room_id=room_id, user_id=user_id))
         return None
     else:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)

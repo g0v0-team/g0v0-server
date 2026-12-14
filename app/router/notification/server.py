@@ -142,22 +142,25 @@ class ChatServer:
             channel_id: The channel ID to broadcast to.
             event: Chat event to broadcast.
         """
-        users_in_channel = self.channels.get(channel_id, [])
-        logger.info(f"Broadcasting to channel {channel_id}, users: {users_in_channel}")
+        from app.database.room import Room
+        from app.database.room_participated_user import RoomParticipatedUser
 
-        # If no users in channel, check if it's a multiplayer channel
-        if not users_in_channel:
-            try:
-                async with with_db() as session:
-                    channel = await session.get(ChatChannel, channel_id)
-                    if channel and channel.type == ChannelType.MULTIPLAYER:
-                        logger.warning(
-                            f"No users in multiplayer channel {channel_id}, message will not be delivered to anyone"
-                        )
-                        # For multiplayer rooms, this may be normal (all users left the room)
-                        # But we still log this for debugging
-            except Exception as e:
-                logger.error(f"Failed to check channel type for {channel_id}: {e}")
+        async with with_db() as session:
+            channel = await session.get(ChatChannel, channel_id)
+            if channel is None:
+                return
+            if channel.type == ChannelType.MULTIPLAYER:
+                users_in_channel = (
+                    await session.exec(
+                        select(RoomParticipatedUser.user_id)
+                        .join(Room, col(Room.id) == RoomParticipatedUser.room_id)
+                        .where(Room.channel_id == channel_id, col(RoomParticipatedUser.left_at).is_(None))
+                    )
+                ).all()
+            elif channel.type == ChannelType.PM:
+                users_in_channel = [uid for uid in self.connect_client if self.pm_target_id(channel, uid) is not None]
+            else:
+                users_in_channel = list(self.channels.get(channel_id, []))
 
         for user_id in users_in_channel:
             await self.send_event(user_id, event)
@@ -319,6 +322,21 @@ class ChatServer:
                 data=channel_resp,  # pyright: ignore[reportArgumentType]
             ),
         )
+
+    async def reconcile_room_channel(self, channel_id: int, user_id: int) -> None:
+        async with with_db() as session:
+            channel = await session.get(ChatChannel, channel_id)
+            if channel is None or channel.type != ChannelType.MULTIPLAYER:
+                return
+            user = await session.get(User, user_id)
+            if user is None:
+                return
+            subscribed = await self.is_user_in_channel(channel_id, user_id)
+            active = await self.can_access_channel(session, channel, user_id)
+            if active and not subscribed:
+                await self.join_channel(user, channel)
+            elif subscribed and not active:
+                await self.leave_channel(user, channel)
 
     async def join_room_channel(self, channel_id: int, user_id: int):
         """Join a room channel (called from external multiplayer system).
@@ -529,5 +547,23 @@ async def chat_websocket(
         db_channel = (await session.exec(select(ChatChannel).where(ChatChannel.channel_id == 1))).first()
         if db_channel is not None:
             await server.join_channel(user, db_channel)
+
+        from app.database.room import Room
+        from app.database.room_participated_user import RoomParticipatedUser
+
+        room_channels = (
+            await session.exec(
+                select(ChatChannel)
+                .join(Room, col(Room.channel_id) == ChatChannel.channel_id)
+                .join(RoomParticipatedUser, col(RoomParticipatedUser.room_id) == Room.id)
+                .where(
+                    ChatChannel.type == ChannelType.MULTIPLAYER,
+                    RoomParticipatedUser.user_id == user_id,
+                    col(RoomParticipatedUser.left_at).is_(None),
+                )
+            )
+        ).all()
+        for room_channel in room_channels:
+            await server.join_channel(user, room_channel)
 
         await _listen_stop(websocket, user_id, factory)
