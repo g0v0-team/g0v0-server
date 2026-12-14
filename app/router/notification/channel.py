@@ -329,7 +329,7 @@ class CreateChannelReq(BaseModel):
 
 @router.post(
     "/chat/channels",
-    responses={200: api_doc("Created channel", ChatChannelModel, ["recent_messages.sender"])},
+    responses={200: api_doc("Created channel", ChatChannelModel)},
     name="Create Channel",
     description="Create a new PM/announcement channel. Rejoins existing PM channel if one exists.",
     tags=["Chat"],
@@ -357,44 +357,35 @@ async def create_channel(
     if await current_user.is_restricted(session):
         raise RequestError(ErrorType.MESSAGING_RESTRICTED)
 
-    if req.type == "PM":
-        target = await session.get(User, req.target_id)
-        if not target or await target.is_restricted(session):
-            raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
-        is_can_pm, block = await target.is_user_can_pm(current_user, session)
-        if not is_can_pm:
-            raise RequestError(ErrorType.MESSAGING_RESTRICTED, {"reason": block})
+    # Announcement management is not supported by the public chat API.
+    if req.type == "ANNOUNCE":
+        raise RequestError(ErrorType.FORBIDDEN)
 
-        channel = await ChatChannel.get_pm_channel(
-            current_user.id,
-            req.target_id,  # pyright: ignore[reportArgumentType]
-            session,
-        )
-        channel_name = f"pm_{current_user.id}_{req.target_id}"
-    else:
-        channel_name = req.channel.name if req.channel else "Unnamed Channel"
-        result = await session.exec(select(ChatChannel).where(ChatChannel.channel_name == channel_name))
-        channel = result.first()
+    if req.target_id is None:
+        raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
+    target = await session.get(User, req.target_id)
+    if not target or await target.is_restricted(session):
+        raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
+    is_can_pm, block = await target.is_user_can_pm(current_user, session)
+    if not is_can_pm:
+        raise RequestError(ErrorType.MESSAGING_RESTRICTED, {"reason": block})
+
+    channel = await ChatChannel.get_pm_channel(current_user.id, req.target_id, session)
 
     if channel is None:
         channel = ChatChannel(
-            channel_name=channel_name,
-            description=req.channel.description if req.channel else "Private message channel",
-            type=ChannelType.PM if req.type == "PM" else ChannelType.ANNOUNCE,
+            channel_name=f"pm_{current_user.id}_{req.target_id}",
+            description="Private message channel",
+            type=ChannelType.PM,
         )
         session.add(channel)
         await session.commit()
         await session.refresh(channel)
         await session.refresh(current_user)
-    if req.type == "PM":
-        await session.refresh(target)  # pyright: ignore[reportPossiblyUnboundVariable]
-        await server.batch_join_channel([target, current_user], channel)  # pyright: ignore[reportPossiblyUnboundVariable]
-    else:
-        target_users = await session.exec(select(User).where(col(User.id).in_(req.target_ids or [])))
-        await server.batch_join_channel([*target_users, current_user], channel)
+    await session.refresh(target)
+    await server.batch_join_channel([target, current_user], channel)
 
     await server.join_channel(current_user, channel)
 
-    return await ChatChannelModel.transform(
-        channel, user=current_user, server=server, includes=["recent_messages.sender"]
-    )
+    # chat.write_manage permits membership changes, not reading message history.
+    return await ChatChannelModel.transform(channel, user=current_user, server=server)

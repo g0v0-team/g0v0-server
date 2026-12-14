@@ -235,10 +235,15 @@ class ChatChannel(ChatChannelModel, table=True):
 
     @classmethod
     async def get_pm_channel(cls, user1: int, user2: int, session: AsyncSession) -> "ChatChannel | None":
-        channel = await cls.get(f"pm_{user1}_{user2}", session)
-        if channel is None:
-            channel = await cls.get(f"pm_{user2}_{user1}", session)
-        return channel
+        for name in (f"pm_{user1}_{user2}", f"pm_{user2}_{user1}"):
+            channel = (await session.exec(select(cls).where(cls.channel_name == name))).first()
+            if channel is not None:
+                if channel.type != ChannelType.PM:
+                    from app.models.error import ErrorType, RequestError
+
+                    raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
+                return channel
+        return None
 
 
 # ChatMessage
