@@ -77,16 +77,19 @@ async def process_daily_challenge_score(session: AsyncSession, user_id: int, roo
 
     score = (
         await session.exec(
-            select(PlaylistBestScore).where(
+            select(PlaylistBestScore)
+            .where(
                 PlaylistBestScore.user_id == user_id,
                 PlaylistBestScore.room_id == room_id,
                 PlaylistBestScore.playlist_id == 0,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).first()
     if not score or not score.score.passed:
         return
-    stats = await session.get(DailyChallengeStats, user_id)
+    stats = await session.get(DailyChallengeStats, user_id, with_for_update=True, populate_existing=True)
     if not stats:
         stats = DailyChallengeStats(user_id=user_id)
         session.add(stats)

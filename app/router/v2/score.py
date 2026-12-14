@@ -72,7 +72,6 @@ from app.models.score import (
     SoloScoreSubmissionInfo,
 )
 from app.plugins import hub
-from app.service.beatmap_cache_service import get_beatmap_cache_service
 from app.service.user_cache_service import refresh_user_cache_background
 from app.service.verification_service import lock_user
 from app.v2_ipc import get_ipc_client
@@ -89,10 +88,8 @@ from fastapi import (
     Response,
     Security,
 )
-from httpx import HTTPError
 from pydantic import BaseModel
 from pyrate_limiter import Duration, Rate
-from sqlalchemy.orm import joinedload
 from sqlmodel import col, exists, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -192,6 +189,9 @@ async def submit_score(
     db: AsyncSession,
     redis: Redis,
     fetcher: Fetcher,
+    *,
+    room_id: int | None = None,
+    playlist_id: int | None = None,
 ):
     """Submit a score using a score token.
 
@@ -203,6 +203,8 @@ async def submit_score(
         db: Database session.
         redis: Redis connection.
         fetcher: Fetcher service for external data.
+        room_id: Required room for a playlist submission, if any.
+        playlist_id: Required playlist item for a playlist submission, if any.
 
     Returns:
         dict: The submitted score response.
@@ -215,47 +217,72 @@ async def submit_score(
 
     if not info.passed:
         info.rank = Rank.F
+    # Serialize submissions for this user, including their first playlist attempt.
+    await lock_user(db, user_id)
     score_token = (
-        await db.exec(select(ScoreToken).options(joinedload(ScoreToken.beatmap)).where(ScoreToken.id == token))
+        await db.exec(
+            select(ScoreToken)
+            .where(ScoreToken.id == token, ScoreToken.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).first()
-    if not score_token or score_token.user_id != user_id:
+    if score_token is None:
         raise RequestError(ErrorType.SCORE_TOKEN_NOT_FOUND)
-    if score_token.score_id:
+    if room_id is not None:
+        if score_token.playlist_item_id != playlist_id:
+            raise RequestError(ErrorType.SCORE_TOKEN_PLAYLIST_ITEM_MISMATCH)
+        if score_token.room_id != room_id:
+            raise RequestError(ErrorType.SCORE_TOKEN_ROOM_MISMATCH)
+    elif score_token.room_id is not None or score_token.playlist_item_id is not None:
+        raise RequestError(ErrorType.SCORE_TOKEN_NOT_FOUND)
+
+    created = score_token.score_id is None
+    if score_token.score_id is not None:
         score = (
             await db.exec(
-                select(Score).where(
+                select(Score)
+                .where(
                     Score.id == score_token.score_id,
                     Score.user_id == user_id,
                 )
+                .with_for_update()
             )
         ).first()
         if not score:
             raise RequestError(ErrorType.SCORE_NOT_FOUND)
     else:
-        beatmap = score_token.beatmap_id
-        try:
-            cache_service = get_beatmap_cache_service(redis, fetcher)
-            await cache_service.smart_preload_for_score(beatmap)
-        except Exception as e:
-            logger.debug(f"Beatmap preload failed for {beatmap}: {e}")
+        room = await db.get(Room, room_id) if room_id is not None else None
+        if room_id is not None and room is None:
+            raise RequestError(ErrorType.ROOM_NOT_FOUND)
+        if room is not None and room.max_attempts:
+            attempts = (
+                await db.exec(
+                    select(ItemAttemptsCount.attempts)
+                    .where(ItemAttemptsCount.room_id == room_id, ItemAttemptsCount.user_id == user_id)
+                    .with_for_update()
+                )
+            ).first() or 0
+            if attempts >= room.max_attempts:
+                raise RequestError(ErrorType.MAX_ATTEMPTS_REACHED)
 
-        try:
-            db_beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=beatmap)
-        except HTTPError:
-            logger.warning(f"Score submission failed: beatmap {beatmap} not found for user {user_id}, token {token}")
+        beatmap = await db.get(Beatmap, score_token.beatmap_id)
+        if beatmap is None:
             raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
         score = await process_score(
             user=current_user,
-            beatmap=db_beatmap,
+            beatmap=beatmap,
             score_token=score_token,
             info=info,
             session=db,
         )
-        await db.refresh(score_token)
-        score_id = score.id
-        score_token.score_id = score_id
-        await db.commit()
-        await db.refresh(score)
+        score_token.score_id = score.id
+        if room_id is not None and playlist_id is not None and room is not None:
+            is_realtime = room.category == RoomCategory.REALTIME
+            await process_playlist_best_score(room_id, playlist_id, user_id, score, is_realtime, db)
+            if room.category == RoomCategory.DAILY_CHALLENGE and score.passed and playlist_id == 0:
+                await process_daily_challenge_score(db, user_id, room_id)
+            await ItemAttemptsCount.get_or_create(room_id, user_id, db, include_failed=is_realtime)
 
     resp = await ScoreModel.transform(
         score,
@@ -265,9 +292,28 @@ async def submit_score(
         f"mode={score.gamemode}, passed={score.passed}, pp={score.pp}"
     )
     await db.commit()
-    background_task.add_task(_process_user_achievement, resp["id"])
-    background_task.add_task(_process_user, resp["id"], user_id, redis, fetcher)
+    if created:
+        if room_id is not None and playlist_id is not None:
+            hub.emit(
+                MultiplayerScoreSubmittedEvent(
+                    submission_info=info, room_id=room_id, playlist_id=playlist_id, user_id=user_id
+                )
+            )
+            background_task.add_task(_decrement_playlist_gameplay_players, redis, room_id)
+        else:
+            hub.emit(SoloScoreSubmittedEvent(submission_info=info, user_id=user_id))
+        background_task.add_task(_process_user_achievement, resp["id"])
+        background_task.add_task(_process_user, resp["id"], user_id, redis, fetcher)
     return resp
+
+
+async def _decrement_playlist_gameplay_players(redis: Redis, room_id: int) -> None:
+    try:
+        key = f"multiplayer:{room_id}:gameplay:players"
+        if await redis.exists(key):
+            await redis.decr(key)
+    except Exception as exc:
+        logger.warning(f"Could not update gameplay players for room {room_id}: {exc}")
 
 
 async def _preload_beatmap_for_pp_calculation(beatmap_id: int) -> None:
@@ -355,7 +401,7 @@ async def get_beatmap_scores(
     type: Annotated[
         LeaderboardType,
         Query(
-            description=("Leaderboard type: GLOBAL / COUNTRY / FRIENDS / TEAM"),
+            description="Leaderboard type: GLOBAL / COUNTRY / FRIENDS / TEAM",
         ),
     ] = LeaderboardType.GLOBAL,
     limit: Annotated[int, Query(ge=1, le=200, description="Number of results (1-200)")] = 50,
@@ -879,13 +925,6 @@ async def submit_solo_score(
     Returns:
         dict: The submitted score.
     """
-    hub.emit(
-        SoloScoreSubmittedEvent(
-            submission_info=info,
-            user_id=current_user.id,
-        )
-    )
-
     return await submit_score(background_task, info, token, current_user, db, redis, fetcher)
 
 
@@ -989,7 +1028,7 @@ async def create_playlist_score(
         )
     )
     agg = agg.first()
-    if agg and room.max_attempts and agg.attempts >= room.max_attempts:
+    if room.max_attempts and (agg.attempts if agg else 0) >= room.max_attempts:
         raise RequestError(ErrorType.MAX_ATTEMPTS_REACHED)
     if item.expired:
         raise RequestError(ErrorType.PLAYLIST_ITEM_EXPIRED)
@@ -1076,34 +1115,10 @@ async def submit_playlist_score(
     if await current_user.is_restricted(session):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
-    user_id = current_user.id
-
-    hub.emit(
-        MultiplayerScoreSubmittedEvent(
-            submission_info=info,
-            room_id=room_id,
-            playlist_id=playlist_id,
-            user_id=user_id,
-        )
-    )
-
     item = (await session.exec(select(Playlist).where(Playlist.id == playlist_id, Playlist.room_id == room_id))).first()
     if not item:
         raise RequestError(ErrorType.PLAYLIST_ITEM_NOT_FOUND)
-    room = await session.get(Room, room_id)
-    if not room:
-        raise RequestError(ErrorType.ROOM_NOT_FOUND)
-    score_token = (await session.exec(select(ScoreToken).where(ScoreToken.id == token))).first()
-    if not score_token:
-        raise RequestError(ErrorType.SCORE_TOKEN_NOT_FOUND)
-    if score_token.user_id != user_id:
-        raise RequestError(ErrorType.SCORE_TOKEN_USER_MISMATCH)
-    if score_token.playlist_item_id != playlist_id:
-        raise RequestError(ErrorType.SCORE_TOKEN_PLAYLIST_ITEM_MISMATCH)
-    if score_token.room_id != room_id:
-        raise RequestError(ErrorType.SCORE_TOKEN_ROOM_MISMATCH)
-    room_category = room.category
-    score_resp = await submit_score(
+    return await submit_score(
         background_task,
         info,
         token,
@@ -1111,22 +1126,9 @@ async def submit_playlist_score(
         session,
         redis,
         fetcher,
+        room_id=room_id,
+        playlist_id=playlist_id,
     )
-    await process_playlist_best_score(
-        room_id,
-        playlist_id,
-        user_id,
-        score_resp["id"],
-        score_resp["total_score"],
-        session,
-        redis,
-    )
-    await session.commit()
-    if room_category == RoomCategory.DAILY_CHALLENGE and score_resp["passed"]:
-        await process_daily_challenge_score(session, user_id, room_id)
-    await ItemAttemptsCount.get_or_create(room_id, user_id, session)
-    await session.commit()
-    return score_resp
 
 
 class IndexedScoreResp(MultiplayerScores):
@@ -1223,6 +1225,7 @@ async def index_playlist_scores(
                 PlaylistBestScore.playlist_id == playlist_id,
                 PlaylistBestScore.room_id == room_id,
                 filter_case,
+                col(Score.passed).is_(True) if room.category != RoomCategory.REALTIME else True,
                 ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
             )
             .order_by(sort_case)
@@ -1241,7 +1244,9 @@ async def index_playlist_scores(
             or score["user_id"] == user_id
         ):
             user_score = score
-            user_score["position"] = await get_position(room_id, playlist_id, score["id"], session)
+            user_score["position"] = await get_position(
+                room_id, playlist_id, score["id"], session, passing_only=room.category != RoomCategory.REALTIME
+            )
             break
 
     resp = IndexedScoreResp(
@@ -1382,26 +1387,23 @@ async def get_user_playlist_score(
     Raises:
         RequestError: If the score is not found.
     """
-    score_record = None
-    start_time = time.time()
-    while time.time() - start_time < READ_SCORE_TIMEOUT:
-        score_record = (
-            await session.exec(
-                select(PlaylistBestScore).where(
-                    PlaylistBestScore.user_id == user_id,
-                    PlaylistBestScore.playlist_id == playlist_id,
-                    PlaylistBestScore.room_id == room_id,
-                    ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
-                )
-            )
-        ).first()
-        if score_record:
-            break
-    if not score_record:
-        raise RequestError(ErrorType.SCORE_NOT_FOUND)
     room = await session.get(Room, room_id)
     if not room:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
+    is_playlist = room.category != RoomCategory.REALTIME
+    score_record = (
+        await session.exec(
+            select(PlaylistBestScore).where(
+                PlaylistBestScore.user_id == user_id,
+                PlaylistBestScore.playlist_id == playlist_id,
+                PlaylistBestScore.room_id == room_id,
+                ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
+                col(PlaylistBestScore.score).has(col(Score.passed).is_(True)) if is_playlist else True,
+            )
+        )
+    ).first()
+    if not score_record:
+        raise RequestError(ErrorType.SCORE_NOT_FOUND)
 
     resp = await ScoreModel.transform(
         score_record.score,
@@ -1412,7 +1414,7 @@ async def get_user_playlist_score(
         ],
         playlist_id=playlist_id,
         room_id=room_id,
-        is_playlist=room.category != RoomCategory.REALTIME,
+        is_playlist=is_playlist,
     )
     return resp
 

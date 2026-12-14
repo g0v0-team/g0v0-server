@@ -288,7 +288,7 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
                     PlaylistBestScore.playlist_id == playlist_id,
                     PlaylistBestScore.room_id == room_id,
                     ~User.is_restricted_query(col(PlaylistBestScore.user_id)),
-                    col(PlaylistBestScore.score).has(col(Score.passed).is_(True)) if not is_playlist else True,
+                    col(PlaylistBestScore.score).has(col(Score.passed).is_(True)) if is_playlist else True,
                 )
             )
         ).all()
@@ -296,11 +296,10 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
         higher_scores = []
         lower_scores = []
         for score in scores:
-            total_score = score.score.total_score
             resp = await ScoreModel.transform(score.score, includes=ScoreModel.MULTIPLAYER_BASE_INCLUDES)
-            if score.total_score > total_score:
+            if score.total_score > _score.total_score:
                 higher_scores.append(resp)
-            elif score.total_score < total_score:
+            elif score.total_score < _score.total_score:
                 lower_scores.append(resp)
 
         return ScoreAround(
@@ -1167,7 +1166,7 @@ async def process_score(
         started_at=score_token.created_at,
         user_id=user.id,
         preserve=info.passed,
-        map_md5=score_token.beatmap.checksum,
+        map_md5=beatmap.checksum,
         has_replay=False,
         type="lazer",
         n300=info.statistics.get(HitResult.GREAT, 0),
@@ -1218,8 +1217,7 @@ async def process_score(
         mods=info.mods,
         hits=sum(info.statistics.values()) if info.statistics else 0,
     )
-    await session.commit()
-    await session.refresh(score)
+    await session.flush()
     return score
 
 

@@ -100,25 +100,27 @@ class ItemAttemptsCount(AsyncAttrs, ItemAttemptsCountModel, table=True):
         result = await session.exec(stmt)
         return result.first() or 0
 
-    async def update(self, session: AsyncSession):
+    async def update(self, session: AsyncSession, *, include_failed: bool):
         playlist_scores = (
             await session.exec(
-                select(PlaylistBestScore).where(
+                select(PlaylistBestScore)
+                .where(
                     PlaylistBestScore.room_id == self.room_id,
                     PlaylistBestScore.user_id == self.user_id,
                 )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).all()
         self.attempts = sum(score.attempts for score in playlist_scores)
-        self.total_score = sum(score.total_score for score in playlist_scores)
-        self.pp = sum(score.score.pp for score in playlist_scores)
         passed_scores = [score for score in playlist_scores if score.score.passed]
+        ranked_scores = playlist_scores if include_failed else passed_scores
+        self.total_score = sum(score.total_score for score in ranked_scores)
+        self.pp = sum(score.score.pp for score in ranked_scores)
         self.completed = len(passed_scores)
         self.accuracy = (
             sum(score.score.accuracy for score in passed_scores) / self.completed if self.completed > 0 else 0.0
         )
-        await session.commit()
-        await session.refresh(self)
 
     @classmethod
     async def get_or_create(
@@ -126,18 +128,21 @@ class ItemAttemptsCount(AsyncAttrs, ItemAttemptsCountModel, table=True):
         room_id: int,
         user_id: int,
         session: AsyncSession,
+        *,
+        include_failed: bool = False,
     ) -> "ItemAttemptsCount":
         item_attempts = await session.exec(
-            select(cls).where(
+            select(cls)
+            .where(
                 cls.room_id == room_id,
                 cls.user_id == user_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         item_attempts = item_attempts.first()
         if item_attempts is None:
             item_attempts = cls(room_id=room_id, user_id=user_id)
             session.add(item_attempts)
-            await session.commit()
-            await session.refresh(item_attempts)
-        await item_attempts.update(session)
+        await item_attempts.update(session, include_failed=include_failed)
         return item_attempts

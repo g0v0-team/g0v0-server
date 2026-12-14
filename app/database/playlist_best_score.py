@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 from .user import User
 
-from redis.asyncio import Redis
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Integer, Relationship, SQLModel, col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -41,10 +40,9 @@ async def process_playlist_best_score(
     room_id: int,
     playlist_id: int,
     user_id: int,
-    score_id: int,
-    total_score: int,
+    score: "Score",
+    is_realtime: bool,
     session: AsyncSession,
-    redis: Redis,
 ):
     """Process and update best score for a playlist item.
 
@@ -52,36 +50,39 @@ async def process_playlist_best_score(
         room_id: The multiplayer room ID.
         playlist_id: The playlist item ID.
         user_id: The user ID.
-        score_id: The score ID.
-        total_score: The total score achieved.
+        score: The newly saved score.
+        is_realtime: Whether failed scores are eligible for the best score.
         session: Database session.
-        redis: Redis client.
     """
     previous = (
         await session.exec(
-            select(PlaylistBestScore).where(
+            select(PlaylistBestScore)
+            .where(
                 PlaylistBestScore.room_id == room_id,
                 PlaylistBestScore.playlist_id == playlist_id,
                 PlaylistBestScore.user_id == user_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).first()
     if previous is None:
         previous = PlaylistBestScore(
             user_id=user_id,
-            score_id=score_id,
+            score_id=score.id,
             room_id=room_id,
             playlist_id=playlist_id,
-            total_score=total_score,
+            # Failed-only rows retain attempt counts without contributing to the leaderboard.
+            total_score=score.total_score if score.passed or is_realtime else 0,
         )
         session.add(previous)
-    elif not previous.score.passed or previous.total_score < total_score:
-        previous.score_id = score_id
-        previous.total_score = total_score
+    elif (score.passed or is_realtime) and (
+        previous.total_score < score.total_score or (score.passed and not previous.score.passed)
+    ):
+        previous.score_id = score.id
+        previous.total_score = score.total_score
     previous.attempts += 1
-    await session.commit()
-    if await redis.exists(f"multiplayer:{room_id}:gameplay:players"):
-        await redis.decr(f"multiplayer:{room_id}:gameplay:players")
+    await session.flush()
 
 
 async def get_position(
@@ -89,6 +90,8 @@ async def get_position(
     playlist_id: int,
     score_id: int,
     session: AsyncSession,
+    *,
+    passing_only: bool = False,
 ) -> int:
     """Get the leaderboard position of a score.
 
@@ -97,10 +100,13 @@ async def get_position(
         playlist_id: The playlist item ID.
         score_id: The score ID.
         session: Database session.
+        passing_only: Exclude failed scores from the ranking.
 
     Returns:
         The position (1-indexed) of the score on the leaderboard.
     """
+    from .score import Score
+
     rownum = (
         func.row_number()
         .over(
@@ -117,6 +123,7 @@ async def get_position(
         .where(
             PlaylistBestScore.playlist_id == playlist_id,
             PlaylistBestScore.room_id == room_id,
+            col(PlaylistBestScore.score).has(col(Score.passed).is_(True)) if passing_only else True,
         )
         .subquery()
     )
