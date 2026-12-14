@@ -396,7 +396,7 @@ async def rate_beatmapset(
         if not has_passed.first():
             raise RequestError(ErrorType.BEATMAPSET_HAS_NOT_BEEN_PLAYED)
         vote = insert(BeatmapRating).values(beatmapset_id=beatmapset_id, user_id=user_id, rating=rating)
-        await db.execute(vote.on_duplicate_key_update(rating=rating))
+        await db.exec(vote.on_duplicate_key_update(rating=rating))
     await db.commit()
 
     updated_rating = (
