@@ -10,7 +10,7 @@ from app.database.auth import OAuthToken
 from app.database.verification import LoginSession, LoginSessionResp, TrustedDevice, TrustedDeviceResp
 from app.dependencies.database import Database
 from app.dependencies.geoip import GeoIPService
-from app.dependencies.user import ClientUser, UserAndToken, get_client_user_and_token
+from app.dependencies.user import ClientUser, UserAndToken, get_first_party_user_and_token
 from app.helpers import extract_user_agent, utcnow
 from app.log import log
 from app.models.error import ErrorType, RequestError
@@ -106,7 +106,7 @@ async def stable_verification(
 )
 async def get_sessions(
     session: Database,
-    user_and_token: Annotated[UserAndToken, Security(get_client_user_and_token, scopes=["*"])],
+    user_and_token: Annotated[UserAndToken, Security(get_first_party_user_and_token, scopes=["*"])],
     geoip: GeoIPService,
 ):
     current_user, token = user_and_token
@@ -144,7 +144,7 @@ async def get_sessions(
 async def delete_session(
     session: Database,
     session_id: int,
-    user_and_token: Annotated[UserAndToken, Security(get_client_user_and_token, scopes=["*"])],
+    user_and_token: Annotated[UserAndToken, Security(get_first_party_user_and_token, scopes=["*"])],
 ):
     current_user, token = user_and_token
     user_id = current_user.id
@@ -191,7 +191,7 @@ class TrustedDevicesResp(BaseModel):
 )
 async def get_trusted_devices(
     session: Database,
-    user_and_token: Annotated[UserAndToken, Security(get_client_user_and_token, scopes=["*"])],
+    user_and_token: Annotated[UserAndToken, Security(get_first_party_user_and_token, scopes=["*"])],
     geoip: GeoIPService,
 ):
     current_user, token = user_and_token
@@ -232,7 +232,7 @@ async def get_trusted_devices(
 async def delete_trusted_device(
     session: Database,
     device_id: int,
-    user_and_token: Annotated[UserAndToken, Security(get_client_user_and_token, scopes=["*"])],
+    user_and_token: Annotated[UserAndToken, Security(get_first_party_user_and_token, scopes=["*"])],
 ):
     current_user, token = user_and_token
     user_id = current_user.id

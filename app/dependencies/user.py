@@ -132,7 +132,7 @@ async def get_client_user_no_verified(user_and_token: UserAndToken = Depends(get
     return user_and_token[0]
 
 
-async def get_client_user(
+async def get_verified_client_user_and_token(
     db: Database,
     request: Request,
     redis: Annotated[Redis, Depends(get_redis), FastDepends(get_redis)],
@@ -146,7 +146,26 @@ async def get_client_user(
     state.require_valid()
     if state.status == SessionStatus.PENDING:
         raise RequestError(ErrorType.USER_NOT_VERIFIED, {"method": state.method or "mail"})
-    return user
+    return user, token
+
+
+async def get_client_user(user_and_token: UserAndToken = Depends(get_verified_client_user_and_token)):
+    return user_and_token[0]
+
+
+async def get_first_party_user_and_token(
+    user_and_token: UserAndToken = Depends(get_verified_client_user_and_token),
+) -> UserAndToken:
+    _, token = user_and_token
+    if token.client_id not in (settings.osu_client_id, settings.osu_web_client_id):
+        raise RequestError(ErrorType.FORBIDDEN)
+    if "*" not in token.scope.split(","):
+        raise RequestError(ErrorType.INSUFFICIENT_SCOPE, {"scope": "*"})
+    return user_and_token
+
+
+async def get_first_party_user(user_and_token: UserAndToken = Depends(get_first_party_user_and_token)):
+    return user_and_token[0]
 
 
 async def _validate_token(

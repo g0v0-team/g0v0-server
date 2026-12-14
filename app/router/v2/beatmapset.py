@@ -24,7 +24,7 @@ from app.dependencies.database import Database, Redis
 from app.dependencies.fetcher import Fetcher
 from app.dependencies.geoip import IPAddress, get_geoip_helper
 from app.dependencies.param import BodyOrForm
-from app.dependencies.user import ClientUser, get_current_user, get_optional_user
+from app.dependencies.user import ClientUser, get_first_party_user, get_optional_user
 from app.helpers import api_doc, asset_proxy_response
 from app.models.beatmap import SearchQueryModel
 from app.models.error import ErrorType, RequestError
@@ -371,7 +371,7 @@ async def rate_beatmapset(
     db: Database,
     beatmapset_id: Annotated[int, Path(..., description="Beatmapset ID")],
     request: Annotated[BeatmapsetRatingRequest, Depends(BodyOrForm(BeatmapsetRatingRequest))],
-    current_user: Annotated[User, Security(get_current_user, scopes=["public"])],
+    current_user: Annotated[User, Security(get_first_party_user, scopes=["*"])],
 ) -> BeatmapsetRatingResponse:
     if await current_user.is_restricted(db):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
