@@ -30,6 +30,7 @@ async def create_playlist_room_from_api(session: AsyncSession, room: APIUploaded
         The created Room object.
     """
     db_room = Room.model_validate({"host_id": host_id, **room.model_dump(exclude={"playlist"})})
+    db_room.participant_count = 0
     db_room.source = RoomSource.LAZER
     db_room.starts_at = utcnow()
     db_room.ends_at = db_room.starts_at + timedelta(minutes=db_room.duration if db_room.duration is not None else 0)
