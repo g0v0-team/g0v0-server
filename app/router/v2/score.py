@@ -286,12 +286,6 @@ async def _preload_beatmap_for_pp_calculation(beatmap_id: int) -> None:
         fetcher = await get_fetcher()
         redis = get_redis()
 
-        # Check if already cached to avoid duplicate downloads
-        cache_key = f"beatmap:raw:{beatmap_id}"
-        if await redis.exists(cache_key):
-            logger.debug(f"Beatmap {beatmap_id} already cached, skipping preload")
-            return
-
         await fetcher.get_or_fetch_beatmap_raw(redis, beatmap_id)
         logger.debug(f"Successfully preloaded beatmap {beatmap_id} for PP calculation")
 
