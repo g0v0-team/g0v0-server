@@ -66,7 +66,7 @@ async def create_daily_challenge_room(
         )
 
 
-@get_scheduler().scheduled_job("cron", hour=0, minute=1, second=0, id="daily_challenge", misfire_grace_time=300)
+@get_scheduler().scheduled_job("cron", hour=0, minute=1, second=0, id="daily_challenge_create", misfire_grace_time=300)
 async def daily_challenge_job() -> None:
     """Scheduled job to create daily challenge rooms.
 
