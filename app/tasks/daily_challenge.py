@@ -17,7 +17,7 @@ from app.database.score import Score
 from app.database.user import User
 from app.dependencies.database import get_redis, with_db
 from app.dependencies.scheduler import get_scheduler
-from app.helpers import are_same_weeks, utcnow
+from app.helpers import are_adjacent_weeks, are_same_weeks, utcnow
 from app.log import logger
 from app.models.mods import APIMod, get_available_mods
 from app.models.room import RoomCategory, RoomSource
@@ -221,8 +221,9 @@ async def process_daily_challenge_top() -> None:
             if stats.last_update is not None and stats.last_update.replace(tzinfo=UTC).date() == now.date():
                 continue
             stats.daily_streak_current = 0
-            if stats.last_weekly_streak and not are_same_weeks(
-                stats.last_weekly_streak.replace(tzinfo=UTC), now - timedelta(days=7)
+            if stats.last_weekly_streak and not (
+                are_same_weeks(stats.last_weekly_streak.replace(tzinfo=UTC), now)
+                or are_adjacent_weeks(stats.last_weekly_streak.replace(tzinfo=UTC), now)
             ):
                 stats.weekly_streak_current = 0
             stats.last_update = now

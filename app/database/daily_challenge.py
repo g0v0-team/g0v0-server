@@ -6,7 +6,7 @@ This module tracks user participation and streaks in daily challenges.
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from app.helpers import are_adjacent_weeks, utcnow
+from app.helpers import are_adjacent_weeks, are_same_weeks, utcnow
 from app.models.model import UTCBaseModel
 
 from sqlalchemy.orm import Mapped
@@ -107,15 +107,15 @@ async def process_daily_challenge_score(session: AsyncSession, user_id: int, roo
     stats.daily_streak_best = max(stats.daily_streak_current, stats.daily_streak_best)
     if stats.last_weekly_streak is None:
         stats.weekly_streak_current = 1
-        stats.weekly_streak_best = 1
+        stats.weekly_streak_best = max(stats.weekly_streak_best, 1)
+    elif are_same_weeks(stats.last_weekly_streak, now):
+        pass
     elif are_adjacent_weeks(stats.last_weekly_streak, now):
         stats.weekly_streak_current += 1
-        if stats.weekly_streak_current > stats.weekly_streak_best:
-            stats.weekly_streak_best = stats.weekly_streak_current
-    elif stats.last_weekly_streak.replace(tzinfo=UTC).date() == now.date():
-        pass
+        stats.weekly_streak_best = max(stats.weekly_streak_current, stats.weekly_streak_best)
     else:
         stats.weekly_streak_current = 1
+        stats.weekly_streak_best = max(stats.weekly_streak_current, stats.weekly_streak_best)
     stats.last_update = now
     stats.last_day_streak = now
     stats.last_weekly_streak = now
