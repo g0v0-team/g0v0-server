@@ -33,7 +33,7 @@ from app.log import log
 from app.models.totp import FinishStatus, StartCreateTotpKeyResp
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt
 from passlib.context import CryptContext
 import pyotp
 from redis.asyncio import Redis
@@ -317,9 +317,14 @@ def verify_token(token: str) -> dict | None:
         The decoded payload, or None if verification fails.
     """
     try:
-        payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
+        payload = jwt.decode(
+            token,
+            settings.secret_key,
+            algorithms=[settings.algorithm],
+            options={"verify_aud": False},
+        )
         return payload
-    except JWTError:
+    except jwt.PyJWTError:
         return None
 
 
