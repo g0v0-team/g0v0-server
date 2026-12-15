@@ -880,6 +880,7 @@ async def create_playlist_score(
     background_task: BackgroundTasks,
     room_id: int,
     playlist_id: int,
+    fetcher: Fetcher,
     verification_service: ClientVerificationService,
     beatmap_id: Annotated[int, Form(description="Beatmap ID")],
     beatmap_hash: Annotated[str, Form(description="Beatmap file hash")],
@@ -895,6 +896,7 @@ async def create_playlist_score(
         background_task: Background tasks handler.
         room_id: The room ID.
         playlist_id: The playlist item ID.
+        fetcher: Fetcher service.
         verification_service: Client verification service.
         beatmap_id: The beatmap ID.
         beatmap_hash: The beatmap file hash.
@@ -961,6 +963,14 @@ async def create_playlist_score(
             raise RequestError(ErrorType.RULESET_MISMATCH_PLAYLIST_ITEM)
         if item.beatmap_id != beatmap_id:
             raise RequestError(ErrorType.BEATMAP_ID_MISMATCH_PLAYLIST_ITEM)
+    else:
+        beatmap = await Beatmap.get_or_fetch(session, fetcher, bid=beatmap_id)
+        if not beatmap:
+            raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
+        if beatmap.beatmapset_id != item.beatmap.beatmapset_id:
+            raise RequestError(ErrorType.BEATMAPSET_MISMATCH_PLAYLIST_ITEM)
+        if beatmap.mode != GameMode.OSU and beatmap.mode != gamemode:
+            raise RequestError(ErrorType.RULESET_MISMATCH_PLAYLIST_ITEM)
     agg = await session.exec(
         select(ItemAttemptsCount).where(
             ItemAttemptsCount.room_id == room_id,
@@ -1056,6 +1066,16 @@ async def submit_playlist_score(
     item = (await session.exec(select(Playlist).where(Playlist.id == playlist_id, Playlist.room_id == room_id))).first()
     if not item:
         raise RequestError(ErrorType.PLAYLIST_ITEM_NOT_FOUND)
+    submitted_mods = {mod["acronym"]: mod for mod in info.mods}
+    for required_mod in item.required_mods:
+        submitted_mod = submitted_mods.get(required_mod["acronym"])
+        if submitted_mod is None:
+            raise RequestError(ErrorType.REQUIRED_MODS_MISSING)
+        required_settings = required_mod.get("settings") or {}
+        if required_settings:
+            submitted_settings = submitted_mod.get("settings") or {}
+            if any(k not in submitted_settings or submitted_settings[k] != v for k, v in required_settings.items()):
+                raise RequestError(ErrorType.REQUIRED_MODS_MISSING)
     return await submit_score(
         background_task,
         info,

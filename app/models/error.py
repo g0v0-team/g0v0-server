@@ -127,6 +127,16 @@ class ErrorType(Enum):
         422,
         "Beatmap ID mismatch in playlist item",
     )
+    BEATMAPSET_MISMATCH_PLAYLIST_ITEM = (
+        "beatmapset_mismatch_playlist_item",
+        422,
+        "Beatmapset mismatch in playlist item",
+    )
+    REQUIRED_MODS_MISSING = (
+        "required_mods_missing",
+        422,
+        "Required mods are missing for this playlist item",
+    )
     PLAYLIST_ITEM_EXPIRED = ("playlist_item_expired", 400, "Playlist item has expired")
     PLAYLIST_ITEM_ALREADY_PLAYED = ("playlist_item_already_played", 400, "Playlist item has already been played")
     PLAYLIST_WIN_CONDITION_INVALID = (
