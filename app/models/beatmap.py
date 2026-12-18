@@ -62,8 +62,9 @@ class Language(IntEnum):
     FRENCH = 7
     GERMAN = 8
     SWEDISH = 9
-    ITALIAN = 10
-    SPANISH = 11
+    # Keep the MySQL ENUM declaration order while using osu! language IDs.
+    ITALIAN = 11
+    SPANISH = 10
     RUSSIAN = 12
     POLISH = 13
     OTHER = 14
