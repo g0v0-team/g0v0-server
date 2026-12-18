@@ -24,12 +24,17 @@ import uuid
 
 from app.database import ChannelType, ChatChannel, Room, User
 from app.dependencies.database import get_redis_pubsub, with_db
+from app.helpers import as_utc, utcnow
 from app.helpers.background_task import bg_tasks
 from app.log import log
 from app.models.score import RULESETS_VERSION_HASH
 from app.router.notification.server import server
 from app.service.user_cache_service import get_user_cache_service
-from app.service.user_presence_mailbox import enqueue_user_presence, is_stale_presence, parse_presence_event_time
+from app.service.user_presence_mailbox import (
+    enqueue_user_presence,
+    is_stale_presence,
+    parse_presence_event_time,
+)
 
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
@@ -44,7 +49,7 @@ logger = log("V2 IPC")
 async def _apply_user_presence(
     user_id: int,
     is_online: bool | None,
-    event_time: datetime,
+    event_time: datetime | None,
     redis_client: Redis,
 ) -> None:
     if is_online is None:
@@ -59,25 +64,38 @@ async def _apply_user_presence(
             ).first()
             if user is None:
                 logger.warning("Received user_online_status_changed notice for unknown user_id: {}", user_id)
-            elif is_stale_presence(user.last_visit, event_time):
+            elif is_stale_presence(user.presence_updated_at, event_time):
                 logger.info(
-                    "Skipped stale presence update for user {}: is_online={}, event_time={}, last_visit={}",
+                    "Skipped stale presence update for user {}: is_online={}, event_time={}, presence_updated_at={}",
                     user_id,
                     is_online,
                     event_time,
-                    user.last_visit,
+                    user.presence_updated_at,
                 )
             else:
-                # last_visit is last-seen, updated on both connect and disconnect.
-                user.last_visit = event_time
+                # Presence ordering uses its own timestamp so score submissions
+                # (which update last_visit) cannot suppress a valid disconnect.
+                presence_updated_at = user.presence_updated_at
+                if event_time is not None:
+                    presence_updated_at = event_time
+                    user.presence_updated_at = event_time
+
+                # last_visit stays the latest activity time; never move it backwards.
+                activity_time = event_time or utcnow()
+                last_visit = user.last_visit
+                if last_visit is None or as_utc(activity_time) > as_utc(last_visit):
+                    last_visit = activity_time
+                    user.last_visit = activity_time
+
                 user.is_online = is_online
                 db.add(user)
                 await db.commit()
                 logger.info(
-                    "Updated user {} presence: is_online={}, last_visit={}",
+                    "Updated user {} presence: is_online={}, last_visit={}, presence_updated_at={}",
                     user_id,
                     is_online,
-                    event_time,
+                    last_visit,
+                    presence_updated_at,
                 )
 
     logger.info(f"Received user online status update for user_id: {user_id}")
@@ -323,11 +341,14 @@ async def init_ipc(redis_client: Redis):
 
         is_online_raw = message.data.get("is_online")
         is_online = None if is_online_raw is None else bool(is_online_raw)
-        event_time = parse_presence_event_time(message.data.get("event_time"))
+        event_time_raw = message.data.get("event_time")
+        event_time = parse_presence_event_time(event_time_raw)
+        if event_time_raw is not None and event_time is None:
+            logger.warning(f"Invalid event_time in user_online_status_changed notice for user ID {user_id}, ignoring")
 
         # Enqueue before any I/O so same-user notices stay in receive order even
         # though each IPC notice runs in its own background task.
-        async def apply(uid: int, online: bool | None, at: datetime) -> None:
+        async def apply(uid: int, online: bool | None, at: datetime | None) -> None:
             await _apply_user_presence(uid, online, at, redis_client)
 
         await enqueue_user_presence(user_id, is_online, event_time, apply)
