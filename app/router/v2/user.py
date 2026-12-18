@@ -121,11 +121,9 @@ async def get_users(
         cached_users = []
         uncached_user_ids = []
 
+        cached_users_by_id = await cache_service.get_users_from_cache(user_ids[:50])
         for user_id in user_ids[:50]:  # Limit to 50
-            # Prefer a full profile cache entry (superset of a card).
-            cached_user = await cache_service.get_user_from_cache(user_id)
-            if not cached_user:
-                cached_user = await cache_service.get_user_from_cache(user_id, compact=True)
+            cached_user = cached_users_by_id.get(user_id)
             if cached_user:
                 cached_users.append(cached_user)
             else:

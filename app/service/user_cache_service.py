@@ -146,6 +146,33 @@ class UserCacheService:
             logger.error(f"Error getting user from cache: {e}")
             return None
 
+    async def get_users_from_cache(self, user_ids: list[int]) -> dict[int, UserDict]:
+        """Batch get user info from cache, preferring full profiles over compact cards."""
+        if not user_ids:
+            return {}
+        try:
+            profile_keys = [self._get_user_cache_key(user_id) for user_id in user_ids]
+            profile_values = await self.redis.mget(profile_keys)
+            results: dict[int, UserDict] = {}
+            missing_ids: list[int] = []
+            for user_id, cached_data in zip(user_ids, profile_values, strict=True):
+                if cached_data:
+                    logger.debug(f"User cache hit for user {user_id}")
+                    results[user_id] = json.loads(cached_data)
+                else:
+                    missing_ids.append(user_id)
+            if missing_ids:
+                card_keys = [self._get_user_cache_key(user_id, compact=True) for user_id in missing_ids]
+                card_values = await self.redis.mget(card_keys)
+                for user_id, cached_data in zip(missing_ids, card_values, strict=True):
+                    if cached_data:
+                        logger.debug(f"User card cache hit for user {user_id}")
+                        results[user_id] = json.loads(cached_data)
+            return results
+        except Exception as e:
+            logger.error(f"Error getting users from cache: {e}")
+            return {}
+
     async def cache_user(
         self,
         user_resp: UserDict,
@@ -365,8 +392,9 @@ class UserCacheService:
     async def refresh_user_cache_on_score_submit(self, session: AsyncSession, user_id: int, mode: GameMode):
         """Refresh user cache after score submission."""
         try:
-            # Invalidate related caches (both v1 and v2)
-            await self.invalidate_user_cache(user_id)
+            # Invalidate related caches (both v1 and v2).
+            # Profile cache invalidation is deferred until after the commit below,
+            # so a concurrent refill cannot retain the old last_visit.
             await self.invalidate_v1_user_cache(user_id)
             await self.invalidate_user_scores_cache(user_id, mode)
 
@@ -378,8 +406,11 @@ class UserCacheService:
                 session.add(user)
                 await session.commit()
                 await session.refresh(user)
+                await self.invalidate_user_cache(user_id)
                 await self._cache_single_user(user)
                 logger.info(f"Refreshed cache for user {user_id} after score submit")
+            else:
+                await self.invalidate_user_cache(user_id)
         except Exception as e:
             logger.error(f"Error refreshing user cache on score submit: {e}")
 
