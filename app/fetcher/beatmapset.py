@@ -143,6 +143,10 @@ class BeatmapsetFetcher(BaseFetcher):
         if query.played != "any":  # Only add non-default values
             cache_data["played"] = query.played
 
+        # Add current cursor string
+        if query.cursor_string:
+            cache_data["cursor"] = query.cursor_string
+
         # Add cursor
         if cursor:
             cache_data["cursor"] = cursor
