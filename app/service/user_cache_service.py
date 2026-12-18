@@ -12,7 +12,7 @@ from app.database import User
 from app.database.score import LegacyScoreResp
 from app.database.user import UserDict, UserModel
 from app.dependencies.database import with_db
-from app.helpers import replace_asset_urls, safe_json_dumps, utcnow
+from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
 
@@ -399,10 +399,18 @@ class UserCacheService:
             await self.invalidate_user_scores_cache(user_id, mode)
 
             # Immediately reload user info
-            user = await session.get(User, user_id)
+            user = (
+                await session.exec(
+                    select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+                )
+            ).first()
             if user and user.id != BANCHOBOT_ID:
                 # Score submission is a last-seen activity, same as official osu!.
-                user.last_visit = utcnow()
+                # Hold the row lock through commit so a concurrent presence update
+                # cannot be overwritten by an earlier timestamp.
+                activity_time = utcnow()
+                if user.last_visit is None or as_utc(activity_time) > as_utc(user.last_visit):
+                    user.last_visit = activity_time
                 session.add(user)
                 await session.commit()
                 await session.refresh(user)
