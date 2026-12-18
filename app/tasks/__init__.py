@@ -11,6 +11,7 @@ from . import (
     beatmapset_update,
     database_cleanup,
     recalculate_failed_score,
+    score_processing,
     screenshot_cleanup,
     trusted_proxies,
     update_client_version,

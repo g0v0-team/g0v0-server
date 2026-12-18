@@ -412,25 +412,23 @@ async def calculate_beatmap_attributes(
     return attr
 
 
-async def clear_cached_beatmap_raws(redis: Redis, beatmaps: list[int] = []):
+async def clear_cached_beatmap_raws(redis: Redis, beatmaps: list[int] | None = None):
     """Clear cached beatmap raw data using non-blocking operations.
 
     Args:
         redis: Redis client instance.
-        beatmaps: List of beatmap IDs to clear. If empty, clears all.
+        beatmaps: IDs to clear. None clears all; an empty list clears nothing.
     """
-    if beatmaps:
-        # Delete in batches to avoid blocking with too many keys
-        batch_size = 50
-        for i in range(0, len(beatmaps), batch_size):
-            batch = beatmaps[i : i + batch_size]
-            keys = [f"beatmap:{bid}:raw" for bid in batch]
-            # Use unlink instead of delete (non-blocking, faster)
-            try:
+    batch_size = 50
+    if beatmaps is None:
+        keys = []
+        async for key in redis.scan_iter(match="beatmap:*:raw", count=batch_size):
+            keys.append(key)
+            if len(keys) >= batch_size:
                 await redis.unlink(*keys)
-            except Exception:
-                # Fallback to delete if unlink is not supported
-                await redis.delete(*keys)
-        return
-
-    await redis.delete("beatmap:*:raw")
+                keys.clear()
+        if keys:
+            await redis.unlink(*keys)
+    else:
+        for i in range(0, len(beatmaps), batch_size):
+            await redis.unlink(*(f"beatmap:{bid}:raw" for bid in beatmaps[i : i + batch_size]))

@@ -11,6 +11,7 @@ from app.database.playlists import Playlist
 from app.database.room import APIUploadedRoom, Room
 from app.dependencies.fetcher import get_fetcher
 from app.helpers import utcnow
+from app.models.error import ErrorType, RequestError
 from app.models.room import MatchType, QueueMode, RoomCategory, RoomSource, RoomStatus
 
 from sqlalchemy import exists
@@ -29,7 +30,10 @@ async def create_playlist_room_from_api(session: AsyncSession, room: APIUploaded
     Returns:
         The created Room object.
     """
-    db_room = Room.model_validate({"host_id": host_id, **room.model_dump(exclude={"playlist"})})
+    if room.category != RoomCategory.NORMAL or room.type != MatchType.PLAYLISTS:
+        raise RequestError(ErrorType.INVALID_REQUEST)
+    db_room = Room.model_validate({"host_id": host_id, **room.model_dump(exclude={"playlist", "channel_id"})})
+    db_room.participant_count = 0
     db_room.source = RoomSource.LAZER
     db_room.starts_at = utcnow()
     db_room.ends_at = db_room.starts_at + timedelta(minutes=db_room.duration if db_room.duration is not None else 0)
@@ -60,7 +64,7 @@ async def create_playlist_room(
     category: RoomCategory = RoomCategory.NORMAL,
     duration: int = 30,
     max_attempts: int | None = None,
-    playlist: list[Playlist] = [],
+    playlist: list[Playlist] | None = None,
 ) -> Room:
     """Create a new playlist room.
 
@@ -76,13 +80,17 @@ async def create_playlist_room(
     Returns:
         The created Room object.
     """
+    playlist = playlist or []
+    # An import can commit internally; resolve it before writing the room.
+    await _ensure_playlist_beatmaps(session, playlist)
+    starts_at = utcnow()
     db_room = Room(
         source=RoomSource.LAZER,
         name=name,
         category=category,
         duration=duration,
-        starts_at=utcnow(),
-        ends_at=utcnow() + timedelta(minutes=duration),
+        starts_at=starts_at,
+        ends_at=starts_at + timedelta(minutes=duration),
         participant_count=0,
         max_attempts=max_attempts,
         type=MatchType.PLAYLISTS,
@@ -93,8 +101,7 @@ async def create_playlist_room(
         host_id=host_id,
     )
     session.add(db_room)
-    await session.commit()
-    await session.refresh(db_room)
+    await session.flush()
 
     channel = ChatChannel(
         channel_name=f"room_{db_room.id}",
@@ -102,17 +109,23 @@ async def create_playlist_room(
         type=ChannelType.MULTIPLAYER,
     )
     session.add(channel)
-    await session.commit()
-    await session.refresh(channel)
-    await session.refresh(db_room)
+    await session.flush()
     db_room.channel_id = channel.channel_id
 
-    await add_playlists_to_room(session, db_room.id, playlist, host_id)
+    await add_playlists_to_room(session, db_room.id, playlist, host_id, ensure_beatmaps=False)
     await session.refresh(db_room)
     return db_room
 
 
-async def add_playlists_to_room(session: AsyncSession, room_id: int, playlist: list[Playlist], owner_id: int):
+async def _ensure_playlist_beatmaps(session: AsyncSession, playlist: list[Playlist]) -> None:
+    for beatmap_id in dict.fromkeys(item.beatmap_id for item in playlist):
+        if not (await session.exec(select(exists().where(col(Beatmap.id) == beatmap_id)))).first():
+            await Beatmap.get_or_fetch(session, await get_fetcher(), beatmap_id)
+
+
+async def add_playlists_to_room(
+    session: AsyncSession, room_id: int, playlist: list[Playlist], owner_id: int, *, ensure_beatmaps: bool = True
+):
     """Add playlist items to a room.
 
     Args:
@@ -120,11 +133,11 @@ async def add_playlists_to_room(session: AsyncSession, room_id: int, playlist: l
         room_id: Room ID.
         playlist: List of playlist items.
         owner_id: Owner user ID.
+        ensure_beatmaps: Whether the beatmap metadata may still need importing.
     """
+    if ensure_beatmaps:
+        await _ensure_playlist_beatmaps(session, playlist)
     for item in playlist:
-        if not (await session.exec(select(exists().where(col(Beatmap.id) == item.beatmap)))).first():
-            fetcher = await get_fetcher()
-            await Beatmap.get_or_fetch(session, fetcher, item.beatmap_id)
         item.room_id = room_id
         item.owner_id = owner_id
         # Playlist room should not have win conditions.

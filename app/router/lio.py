@@ -27,6 +27,7 @@ from .notification.server import server
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 from sqlalchemy import update
+from sqlalchemy.dialects.mysql import insert
 from sqlmodel import col, select
 
 router = APIRouter(prefix="/_lio", include_in_schema=False)
@@ -295,31 +296,9 @@ async def _add_or_update_participant(db: Database, room_id: int, user_id: int) -
         room_id: ID of the room.
         user_id: ID of the user to add.
     """
-    # Composite PK (room_id, user_id): at most one record per (room, user).
-    # Check if user already has an active participation record.
-    existing_result = await db.execute(
-        select(RoomParticipatedUser).where(
-            col(RoomParticipatedUser.room_id) == room_id,
-            col(RoomParticipatedUser.user_id) == user_id,
-            col(RoomParticipatedUser.left_at).is_(None),
-        )
-    )
-    existing = existing_result.first()
-
-    if existing:
-        # Refresh join time
-        await db.execute(
-            update(RoomParticipatedUser)
-            .where(
-                col(RoomParticipatedUser.room_id) == room_id,
-                col(RoomParticipatedUser.user_id) == user_id,
-            )
-            .values(joined_at=utcnow())
-        )
-    else:
-        # Create new participation record
-        participant = RoomParticipatedUser(room_id=room_id, user_id=user_id)
-        db.add(participant)
+    joined_at = utcnow()
+    participant = insert(RoomParticipatedUser).values(room_id=room_id, user_id=user_id, joined_at=joined_at)
+    await db.execute(participant.on_duplicate_key_update(joined_at=joined_at, left_at=None))
 
 
 class BeatmapEnsureRequest(BaseModel):

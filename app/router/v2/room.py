@@ -32,7 +32,7 @@ from .router import router
 
 from fastapi import Path, Query, Security
 from sqlalchemy.sql.elements import ColumnElement
-from sqlmodel import col, exists, select
+from sqlmodel import col, exists, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 
@@ -153,7 +153,7 @@ async def get_all_rooms(
     return resp_list
 
 
-async def _participate_room(room_id: int, user_id: int, db_room: Room, session: AsyncSession, redis: Redis):
+async def _participate_room(room_id: int, user_id: int, db_room: Room, session: AsyncSession) -> bool:
     """Add or update a user's participation in a room.
 
     Args:
@@ -161,16 +161,20 @@ async def _participate_room(room_id: int, user_id: int, db_room: Room, session: 
         user_id: The user ID.
         db_room: The room database object.
         session: Database session.
-        redis: Redis connection for publishing events.
     """
     participated_user = (
         await session.exec(
-            select(RoomParticipatedUser).where(
+            select(RoomParticipatedUser)
+            .where(
                 RoomParticipatedUser.room_id == room_id,
                 RoomParticipatedUser.user_id == user_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).first()
+    if participated_user is not None and participated_user.left_at is None:
+        return False
     if participated_user is None:
         participated_user = RoomParticipatedUser(
             room_id=room_id,
@@ -183,7 +187,7 @@ async def _participate_room(room_id: int, user_id: int, db_room: Room, session: 
         participated_user.joined_at = utcnow()
     db_room.participant_count += 1
 
-    await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
+    return True
 
 
 @router.post(
@@ -223,9 +227,10 @@ async def create_room(
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
     user_id = current_user.id
     db_room = await create_playlist_room_from_api(db, room, user_id)
-    await _participate_room(db_room.id, user_id, db_room, db, redis)
+    await _participate_room(db_room.id, user_id, db_room, db)
     await db.commit()
     await db.refresh(db_room)
+    await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
     created_room = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
     hub.emit(RoomCreatedEvent(room_id=db_room.id, host_user_id=user_id, name=db_room.name, category=db_room.category))
     return created_room
@@ -350,16 +355,18 @@ async def add_user_to_room(
     if current_user.id != user_id:
         raise RequestError(ErrorType.YOU_CANNOT_LET_OTHERS_JOIN_OR_REMOVE)
 
-    db_room = (await db.exec(select(Room).where(Room.id == room_id))).first()
+    db_room = await db.get(Room, room_id, with_for_update=True, populate_existing=True)
     if db_room is not None:
         if db_room.category == RoomCategory.REALTIME:
             raise RequestError(ErrorType.YOU_CANNOT_JOIN_OR_LEAVE_REALTIME_ROOM_BY_API)
-        await _participate_room(room_id, user_id, db_room, db, redis)
+        joined = await _participate_room(room_id, user_id, db_room, db)
         await db.commit()
         await db.refresh(db_room)
-        resp = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
-        hub.emit(RoomUserJoinedEvent(room_id=room_id, user_id=user_id))
-        return resp
+        # Reconcile the chat subscription even if a previous request committed but its publish failed.
+        if joined:
+            hub.emit(RoomUserJoinedEvent(room_id=room_id, user_id=user_id))
+        await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
+        return await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
     else:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
 
@@ -397,25 +404,30 @@ async def remove_user_from_room(
     if current_user.id != user_id:
         raise RequestError(ErrorType.YOU_CANNOT_LET_OTHERS_JOIN_OR_REMOVE)
 
-    db_room = (await db.exec(select(Room).where(Room.id == room_id))).first()
+    db_room = await db.get(Room, room_id, with_for_update=True, populate_existing=True)
     if db_room is not None:
         if db_room.category == RoomCategory.REALTIME:
             raise RequestError(ErrorType.YOU_CANNOT_JOIN_OR_LEAVE_REALTIME_ROOM_BY_API)
         participated_user = (
             await db.exec(
-                select(RoomParticipatedUser).where(
+                select(RoomParticipatedUser)
+                .where(
                     RoomParticipatedUser.room_id == room_id,
                     RoomParticipatedUser.user_id == user_id,
                 )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).first()
-        if participated_user is not None:
+        channel_id = db_room.channel_id
+        left = participated_user is not None and participated_user.left_at is None
+        if participated_user is not None and left:
             participated_user.left_at = utcnow()
-        if db_room.participant_count > 0:
-            db_room.participant_count -= 1
-        await redis.publish("chat:room:left", f"{db_room.channel_id}:{user_id}")
+            db_room.participant_count = max(0, db_room.participant_count - 1)
         await db.commit()
-        hub.emit(RoomUserLeftEvent(room_id=room_id, user_id=user_id))
+        if left:
+            hub.emit(RoomUserLeftEvent(room_id=room_id, user_id=user_id))
+        await redis.publish("chat:room:left", f"{channel_id}:{user_id}")
         return None
     else:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
@@ -462,7 +474,7 @@ async def get_room_leaderboard(
     aggs = await db.exec(
         select(ItemAttemptsCount)
         .where(ItemAttemptsCount.room_id == room_id)
-        .order_by(col(ItemAttemptsCount.total_score).desc())
+        .order_by(col(ItemAttemptsCount.total_score).desc(), col(ItemAttemptsCount.user_id))
     )
     aggs_resp = []
     user_agg = None
@@ -547,8 +559,13 @@ async def get_room_events(
     beatmap_ids = set()
 
     event_resps = []
-    first_event_id = 0
-    last_event_id = 0
+    first_event_id, last_event_id = (
+        await db.exec(
+            select(func.min(MultiplayerEvent.id), func.max(MultiplayerEvent.id)).where(
+                MultiplayerEvent.room_id == room_id
+            )
+        )
+    ).one()
 
     current_playlist_item_id = 0
     for event in events:
@@ -577,8 +594,6 @@ async def get_room_events(
             for score in scores:
                 user_ids.add(score.user_id)
                 beatmap_ids.add(score.beatmap_id)
-        first_event_id = min(first_event_id, event.id)
-        last_event_id = max(last_event_id, event.id)
 
     room = (await db.exec(select(Room).where(Room.id == room_id))).first()
     if room is None:
@@ -590,7 +605,7 @@ async def get_room_events(
     users = await db.exec(select(User).where(col(User.id).in_(user_ids)))
     user_resps = [await UserModel.transform(user, includes=["country"]) for user in users]
 
-    beatmaps = await db.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))
+    beatmaps = (await db.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))).all()
     beatmap_resps = [
         await BeatmapModel.transform(
             beatmap,
@@ -598,15 +613,15 @@ async def get_room_events(
         for beatmap in beatmaps
     ]
 
-    beatmapsets = []
+    beatmapsets = {}
     for beatmap in beatmaps:
         if beatmap.beatmapset_id not in beatmapsets:
-            beatmapsets.append(beatmap.beatmapset)
+            beatmapsets[beatmap.beatmapset_id] = await beatmap.awaitable_attrs.beatmapset
     beatmapset_resps = [
         await BeatmapsetModel.transform(
             beatmapset,
         )
-        for beatmapset in beatmapsets
+        for beatmapset in beatmapsets.values()
     ]
 
     playlist_items_resps = [
@@ -618,8 +633,8 @@ async def get_room_events(
         "beatmapsets": beatmapset_resps,
         "current_playlist_item_id": current_playlist_item_id,
         "events": event_resps,
-        "first_event_id": first_event_id,
-        "last_event_id": last_event_id,
+        "first_event_id": first_event_id or 0,
+        "last_event_id": last_event_id or 0,
         "playlist_items": playlist_items_resps,
         "room": room_resp,
         "user": user_resps,

@@ -440,7 +440,7 @@ async def kick_member(
     if not team_member:
         raise RequestError(ErrorType.USER_NOT_TEAM_MEMBER)
 
-    if team.leader_id == current_user.id:
+    if team.leader_id == user_id:
         raise RequestError(ErrorType.CANNOT_LEAVE_AS_TEAM_LEADER)
 
     current_user_id = current_user.id

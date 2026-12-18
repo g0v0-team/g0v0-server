@@ -137,7 +137,7 @@ async def send_message(
 
     if db_channel is None:
         raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
-    if server.is_user_in_channel(db_channel.channel_id, current_user.id) is False:
+    if not await server.can_access_channel(session, db_channel, current_user.id):
         raise RequestError(ErrorType.YOU_ARE_NOT_IN_CHANNEL)
 
     # Extract all needed attributes immediately to avoid lazy loading later
@@ -145,6 +145,15 @@ async def send_message(
     channel_type = db_channel.type
     channel_name = db_channel.channel_name
     user_id = current_user.id
+
+    if channel_type == ChannelType.PM:
+        target_id = server.pm_target_id(db_channel, user_id)
+        target = await session.get(User, target_id) if target_id is not None else None
+        if target is None:
+            raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
+        allowed, reason = await target.is_user_can_pm(current_user, session)
+        if not allowed:
+            raise RequestError(ErrorType.MESSAGING_RESTRICTED, {"reason": reason})
 
     # For multiplayer rooms, check Redis key before sending message
     if channel_type == ChannelType.MULTIPLAYER:
@@ -237,16 +246,13 @@ async def get_message(
 
     if db_channel is None:
         raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
-    if server.is_user_in_channel(db_channel.channel_id, current_user.id) is False:
+    if not await server.can_access_channel(session, db_channel, current_user.id):
         raise RequestError(ErrorType.YOU_ARE_NOT_IN_CHANNEL)
 
     channel_id = db_channel.channel_id
 
     try:
-        messages = await redis_message_system.get_messages(channel_id, limit, since)
-        if len(messages) >= 2 and messages[0]["message_id"] > messages[-1]["message_id"]:
-            messages.reverse()
-        return messages
+        return await redis_message_system.get_messages(channel_id, limit, since, until)
     except Exception as e:
         logger.warning(f"Failed to get messages from Redis system: {e}")
 
@@ -264,7 +270,9 @@ async def get_message(
     if until is not None:
         # Use DESC to get recent older messages, then reverse to ASC
         query = (
-            base.where(col(ChatMessage.message_id) < until).order_by(col(ChatMessage.message_id).desc()).limit(limit)
+            base.where(col(ChatMessage.message_id) < until, col(ChatMessage.message_id) > since)
+            .order_by(col(ChatMessage.message_id).desc())
+            .limit(limit)
         )
         rows = (await session.exec(query)).all()
         rows = list(rows)
@@ -312,7 +320,7 @@ async def mark_as_read(
 
     if db_channel is None:
         raise RequestError(ErrorType.CHANNEL_NOT_FOUND)
-    if server.is_user_in_channel(db_channel.channel_id, current_user.id) is False:
+    if not await server.can_access_channel(session, db_channel, current_user.id):
         raise RequestError(ErrorType.YOU_ARE_NOT_IN_CHANNEL)
 
     # Extract needed attribute immediately

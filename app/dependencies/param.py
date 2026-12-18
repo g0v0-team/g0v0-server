@@ -24,7 +24,7 @@ def BodyOrForm[T: BaseModel](model: type[T]):  # noqa: N802
     ) -> T:
         content_type = request.headers.get("content-type", "")
 
-        data: dict[str, Any] = {}
+        data: Any
         if "application/json" in content_type:
             try:
                 data = await request.json()
@@ -43,7 +43,7 @@ def BodyOrForm[T: BaseModel](model: type[T]):  # noqa: N802
             data = dict(form)
 
         try:
-            return model(**data)
+            return model.model_validate(data)
         except ValidationError as e:
             raise RequestValidationError(e.errors())
 

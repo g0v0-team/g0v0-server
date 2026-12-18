@@ -83,13 +83,16 @@ class RedisMessageSystem:
         logger.info(f"Message {message_id} sent to Redis cache for channel {channel_id}")
         return message_data
 
-    async def get_messages(self, channel_id: int, limit: int = 50, since: int = 0) -> list[ChatMessageDict]:
+    async def get_messages(
+        self, channel_id: int, limit: int = 50, since: int = 0, until: int | None = None
+    ) -> list[ChatMessageDict]:
         """Get channel messages - prioritize fetching from Redis.
 
         Args:
             channel_id: Channel ID.
             limit: Message count limit.
             since: Starting message ID.
+            until: Exclusive upper message ID bound.
 
         Returns:
             List[ChatMessageDict]: Message list.
@@ -98,7 +101,7 @@ class RedisMessageSystem:
 
         try:
             # Get latest messages from Redis
-            redis_messages = await self._get_from_redis(channel_id, limit, since)
+            redis_messages = await self._get_from_redis(channel_id, limit, since, until)
 
             # Build response object for each message
             async with with_db() as session:
@@ -123,16 +126,21 @@ class RedisMessageSystem:
                         }
                         messages.append(message_resp)
 
-            # If Redis messages insufficient, backfill from database
-            if len(messages) < limit and since == 0:
-                await self._backfill_from_database(channel_id, messages, limit)
-
         except Exception as e:
             logger.error(f"Failed to get messages from Redis: {e}")
-            # Fall back to database query
-            messages = await self._get_from_database_only(channel_id, limit, since)
 
-        return messages[:limit]
+        if since == 0 and until is None and len(messages) == limit:
+            return sorted(messages, key=lambda message: message["message_id"])
+
+        # SQL covers evicted history; Redis includes messages not yet persisted.
+        persisted = await self._get_from_database_only(channel_id, limit, since, until)
+        by_id = {message["message_id"]: message for message in persisted}
+        by_id.update({message["message_id"]: message for message in messages})
+        newest_first = until is not None or since == 0
+        ids = sorted(by_id, reverse=newest_first)[:limit]
+        if newest_first:
+            ids.reverse()
+        return [by_id[message_id] for message_id in ids]
 
     async def _generate_message_id(self, channel_id: int) -> int:
         """Generate unique message ID - ensure globally unique and strictly increasing."""
@@ -183,11 +191,17 @@ class RedisMessageSystem:
             logger.error(f"Failed to store message to Redis: {e}")
             raise
 
-    async def _get_from_redis(self, channel_id: int, limit: int = 50, since: int = 0) -> list[ChatMessageDict]:
+    async def _get_from_redis(
+        self, channel_id: int, limit: int, since: int, until: int | None
+    ) -> list[ChatMessageDict]:
         """Get messages from Redis."""
         try:
             # Get message key list, sorted by message ID
-            if since > 0:
+            if until is not None:
+                message_keys = await self.redis.zrevrangebyscore(
+                    f"channel:{channel_id}:messages", f"({until}", f"({since}", start=0, num=limit
+                )
+            elif since > 0:
                 # Get messages after specified ID (ascending order)
                 message_keys = await self.redis.zrangebyscore(
                     f"channel:{channel_id}:messages",
@@ -213,54 +227,15 @@ class RedisMessageSystem:
                         logger.error(f"Failed to decode message JSON from {key}: {e}")
                         continue
 
-            # Ensure messages sorted by ID ascending (chronological order)
-            messages.sort(key=lambda x: x.get("message_id", 0))
-
-            # If getting latest messages (since=0), keep reverse order (newest first)
-            if since == 0:
-                messages.reverse()
-
             return messages
 
         except Exception as e:
             logger.error(f"Failed to get messages from Redis: {e}")
             return []
 
-    async def _backfill_from_database(self, channel_id: int, existing_messages: list[ChatMessageDict], limit: int):
-        """Backfill historical messages from database."""
-        try:
-            # Find minimum message ID
-            min_id = float("inf")
-            if existing_messages:
-                for msg in existing_messages:
-                    if msg["message_id"] is not None and msg["message_id"] < min_id:
-                        min_id = msg["message_id"]
-
-            needed = limit - len(existing_messages)
-
-            if needed <= 0:
-                return
-
-            async with with_db() as session:
-                from sqlmodel import col, select
-
-                query = select(ChatMessage).where(ChatMessage.channel_id == channel_id)
-
-                if min_id != float("inf"):
-                    query = query.where(col(ChatMessage.message_id) < min_id)
-
-                query = query.order_by(col(ChatMessage.message_id).desc()).limit(needed)
-
-                db_messages = (await session.exec(query)).all()
-
-                for msg in reversed(db_messages):  # Insert in chronological order
-                    msg_resp = await ChatMessageModel.transform(msg, includes=["sender"])
-                    existing_messages.insert(0, msg_resp)
-
-        except Exception as e:
-            logger.error(f"Failed to backfill from database: {e}")
-
-    async def _get_from_database_only(self, channel_id: int, limit: int, since: int) -> list[ChatMessageDict]:
+    async def _get_from_database_only(
+        self, channel_id: int, limit: int, since: int, until: int | None
+    ) -> list[ChatMessageDict]:
         """Get messages from database only (fallback)."""
         try:
             async with with_db() as session:
@@ -269,22 +244,14 @@ class RedisMessageSystem:
                 query = select(ChatMessage).where(ChatMessage.channel_id == channel_id)
 
                 if since > 0:
-                    # Get messages after specified ID, ascending order
                     query = query.where(col(ChatMessage.message_id) > since)
-                    query = query.order_by(col(ChatMessage.message_id).asc()).limit(limit)
-                else:
-                    # Get latest messages, descending order (newest first)
-                    query = query.order_by(col(ChatMessage.message_id).desc()).limit(limit)
+                if until is not None:
+                    query = query.where(col(ChatMessage.message_id) < until)
+                message_id = col(ChatMessage.message_id)
+                order = message_id.asc() if since > 0 and until is None else message_id.desc()
+                messages = (await session.exec(query.order_by(order).limit(limit))).all()
 
-                messages = (await session.exec(query)).all()
-
-                results = await ChatMessageModel.transform_many(messages, includes=["sender"])
-
-                # If since > 0, keep ascending; otherwise reverse to chronological
-                if since == 0:
-                    results.reverse()
-
-                return results
+                return await ChatMessageModel.transform_many(messages, includes=["sender"])
 
         except Exception as e:
             logger.error(f"Failed to get messages from database: {e}")

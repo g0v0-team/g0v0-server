@@ -297,13 +297,15 @@ class UserCacheService:
         Score and beatmapset caches are left in place.
         """
         try:
-            keys_to_delete = [f"user:{user_id}", f"user:{user_id}:card"]
-            pattern = f"user:{user_id}:ruleset:*"
-            keys = await self.redis.keys(pattern)
-            if keys:
-                keys_to_delete.extend(key.decode() if isinstance(key, bytes) else key for key in keys)
-            deleted = await self.redis.delete(*keys_to_delete)
-            logger.info(f"Invalidated {deleted} cache entries for user {user_id}")
+            # Delete user info cache
+            keys = [
+                self._get_user_cache_key(user_id),
+                self._get_user_cache_key(user_id, compact=True),
+                *(self._get_user_cache_key(user_id, mode) for mode in GameMode),
+            ]
+            removed = await self.redis.unlink(*keys)
+            if removed:
+                logger.info(f"Invalidated {removed} cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user cache: {e}")
 
