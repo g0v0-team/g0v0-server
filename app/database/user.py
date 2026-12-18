@@ -709,6 +709,9 @@ class User(AsyncAttrs, UserModel, table=True):
     pw_bcrypt: str = Field(max_length=60)
     silence_end_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     donor_end_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    # Timestamp of the last applied presence transition, used to reject stale notices
+    # without coupling presence ordering to activity time (last_visit).
+    presence_updated_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
 
     account_history: Mapped[list[UserAccountHistory]] = Relationship(back_populates="user")
     statistics: Mapped[list[UserStatistics]] = Relationship(back_populates="user")
