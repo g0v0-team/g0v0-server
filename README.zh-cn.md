@@ -67,7 +67,7 @@ g0v0-server 支持插件，允许开发者为服务器添加新的功能。请�
 
 ## 安全
 
-使用 `openssl rand -hex 32` 生成 JWT 密钥，以保证服务器安全和旁观服务器的正常运行
+使用 `openssl rand -hex 32` 生成 JWT 密钥，以保证服务器安全和 Realtime 服务器的正常运行
 
 使用 `openssl rand -hex 40` 生成前端密钥
 

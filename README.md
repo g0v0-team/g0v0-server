@@ -67,7 +67,7 @@ g0v0-server supports plugins, allowing developers to add new features to the ser
 
 ## Security
 
-Use `openssl rand -hex 32` to generate the JWT secret key to ensure server security and proper operation of the spectator server.
+Use `openssl rand -hex 32` to generate the JWT secret key to ensure server security and proper operation of the Realtime server.
 
 Use `openssl rand -hex 40` to generate the frontend secret key.
 
