@@ -17,25 +17,95 @@ g0v0 v2 IPC specification:
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, NoReturn
 import uuid
 
 from app.database import ChannelType, ChatChannel, Room, User
 from app.dependencies.database import get_redis_pubsub, with_db
+from app.helpers import as_utc, utcnow
 from app.helpers.background_task import bg_tasks
 from app.log import log
 from app.models.score import RULESETS_VERSION_HASH
 from app.router.notification.server import server
 from app.service.user_cache_service import get_user_cache_service
+from app.service.user_presence_mailbox import (
+    enqueue_user_presence,
+    is_stale_presence,
+    parse_presence_event_time,
+)
 
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
+from sqlmodel import select
 
 CHANNEL_NAME = "g0v0:ipc:{server}"
 SERVER_IDENTIFIER = "lazer"
 
 logger = log("V2 IPC")
+
+
+async def _apply_user_presence(
+    user_id: int,
+    is_online: bool | None,
+    event_time: datetime | None,
+    redis_client: Redis,
+) -> None:
+    try:
+        if is_online is None:
+            # Older realtime builds only sent user_id; do not guess the new state.
+            logger.warning("Received user_online_status_changed notice without is_online for user_id: {}", user_id)
+        else:
+            async with with_db() as db:
+                user = (
+                    await db.exec(
+                        select(User)
+                        .where(User.id == user_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).first()
+                if user is None:
+                    logger.warning("Received user_online_status_changed notice for unknown user_id: {}", user_id)
+                elif is_stale_presence(user.presence_updated_at, event_time):
+                    logger.info(
+                        "Skipped stale presence for user {}: is_online={}, event_time={}, presence_updated_at={}",
+                        user_id,
+                        is_online,
+                        event_time,
+                        user.presence_updated_at,
+                    )
+                else:
+                    # Presence ordering uses its own timestamp so score submissions
+                    # (which update last_visit) cannot suppress a valid disconnect.
+                    presence_updated_at = user.presence_updated_at
+                    if event_time is not None:
+                        presence_updated_at = event_time
+                        user.presence_updated_at = event_time
+
+                    # last_visit stays the latest activity time; never move it backwards.
+                    activity_time = event_time or utcnow()
+                    last_visit = user.last_visit
+                    if last_visit is None or as_utc(activity_time) > as_utc(last_visit):
+                        last_visit = activity_time
+                        user.last_visit = activity_time
+
+                    user.is_online = is_online
+                    db.add(user)
+                    await db.commit()
+                    logger.info(
+                        "Updated user {} presence: is_online={}, last_visit={}, presence_updated_at={}",
+                        user_id,
+                        is_online,
+                        last_visit,
+                        presence_updated_at,
+                    )
+    finally:
+        # Preserve the invalidation behaviour even when the DB write fails;
+        # the mailbox will retry the notice and invalidate again after success.
+        logger.info(f"Received user online status update for user_id: {user_id}")
+        await get_user_cache_service(redis_client).invalidate_user_cache(user_id)
 
 
 class IPCMessageType(StrEnum):
@@ -269,8 +339,25 @@ async def init_ipc(redis_client: Redis):
         if user_id is None:
             logger.warning("Received user_online_status_changed notice without user_id")
             return
-        logger.info(f"Received user online status update for user_id: {user_id}")
-        await get_user_cache_service(redis_client).invalidate_user_cache(user_id)
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            logger.warning("Received user_online_status_changed notice with invalid user_id: {}", user_id)
+            return
+
+        is_online_raw = message.data.get("is_online")
+        is_online = None if is_online_raw is None else bool(is_online_raw)
+        event_time_raw = message.data.get("event_time")
+        event_time = parse_presence_event_time(event_time_raw)
+        if event_time_raw is not None and event_time is None:
+            logger.warning(f"Invalid event_time in user_online_status_changed notice for user ID {user_id}, ignoring")
+
+        # Enqueue before any I/O so same-user notices stay in receive order even
+        # though each IPC notice runs in its own background task.
+        async def apply(uid: int, online: bool | None, at: datetime | None) -> None:
+            await _apply_user_presence(uid, online, at, redis_client)
+
+        await enqueue_user_presence(user_id, is_online, event_time, apply)
 
     @ipc_client.handle_request("get_ruleset_hashes")
     async def handle_get_ruleset_hashes(message: IPCMessage):
