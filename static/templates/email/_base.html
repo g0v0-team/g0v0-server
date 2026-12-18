@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="{{ messages.html_lang }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="x-apple-disable-message-reformatting">
+    <meta name="color-scheme" content="light">
+    <meta name="supported-color-schemes" content="light">
+    <title>{{ messages.title }} - {{ server_name }}</title>
+    <style>{% include "_styles.css" %}</style>
+</head>
+<body>
+    <div class="preheader">{{ messages.preheader }}</div>
+    <table role="presentation" class="email-shell" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f7f8fa">
+        <tr>
+            <td align="center" class="email-shell-cell">
+                <table role="presentation" class="container" width="600" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border: 1px solid #d6dde5; border-radius: 14px;">
+                    <tr>
+                        <td class="header" align="center" bgcolor="#e8f3fc" style="border-top: 4px solid #5ca9e5; border-bottom: 1px solid #d6dde5;">
+                            <h1>{{ messages.heading }}</h1>
+                            <p>{{ messages.subtitle }}</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="content">
+                            <p class="greeting">{{ messages.greeting }}</p>
+                            <p class="message">{{ messages.message }}</p>
+                            <div class="code-box">
+                                <div class="code">{{ code }}</div>
+                                <div class="expiry">{{ messages.expiry_before }}<strong>{{ messages.expiry_minutes }}</strong>{{ messages.expiry_after }}</div>
+                            </div>
+                            <div class="notice notice-{{ messages.notice.variant }}">
+                                <h3>{{ messages.notice.title }}</h3>
+                                <ul>
+                                    {% for item in messages.notice['items'] %}
+                                    <li>{{ item }}</li>
+                                    {% endfor %}
+                                </ul>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="footer" align="center" bgcolor="#f7f8fa" style="border-top: 1px solid #d6dde5;">
+                            <p>{{ messages.footer.copyright }}</p>
+                            <p>{{ messages.footer.note }}</p>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>

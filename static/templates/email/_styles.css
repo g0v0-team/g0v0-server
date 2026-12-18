@@ -1,0 +1,220 @@
+/* Shared theme for all transactional emails. */
+
+body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    background-color: #f7f8fa; /* --page */
+    font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%;
+    -ms-text-size-adjust: 100%;
+}
+
+table {
+    border-collapse: collapse;
+    mso-table-lspace: 0pt;
+    mso-table-rspace: 0pt;
+}
+
+.email-shell-cell {
+    padding: 32px 12px;
+}
+
+.container {
+    width: 600px;
+    max-width: 600px;
+    border: 1px solid #d6dde5; /* --line */
+    border-radius: 14px; /* --r-lg */
+    overflow: hidden;
+    box-shadow: 0 6px 18px rgba(10, 15, 20, 0.09); /* --shadow-xl */
+}
+
+.preheader {
+    display: none;
+    max-height: 0;
+    max-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    mso-hide: all;
+    color: transparent;
+    font-size: 1px;
+    line-height: 1px;
+}
+
+.header {
+    background-color: #e8f3fc; /* --accent-soft over --surface */
+    border-top: 4px solid #5ca9e5; /* --brand */
+    border-bottom: 1px solid #d6dde5; /* --line */
+    padding: 36px 32px 32px;
+    text-align: center;
+}
+
+.header h1 {
+    margin: 0;
+    color: #1a2027; /* --fg */
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.2px;
+}
+
+.header p {
+    margin: 8px 0 0;
+    color: #2a72a8; /* --accent-hover */
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.5;
+}
+
+.content {
+    padding: 36px 36px 32px;
+    text-align: left;
+}
+
+.greeting {
+    margin: 0 0 14px;
+    color: #1a2027; /* --fg */
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+.message {
+    margin: 0 0 26px;
+    color: #5b6673; /* --fg-muted */
+    font-size: 15px;
+    line-height: 1.7;
+}
+
+.code-box {
+    margin: 26px 0;
+    padding: 24px 16px;
+    background-color: #eff2f6; /* --surface-2 */
+    border: 1px solid #d6dde5; /* --line */
+    border-radius: 10px; /* --r-md */
+    text-align: center;
+}
+
+.code {
+    color: #2a72a8; /* --accent-hover */
+    font-family: "SFMono-Regular", Menlo, Consolas, "Cascadia Mono", monospace;
+    font-size: 36px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 8px;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+
+.expiry {
+    margin-top: 12px;
+    color: #6a7583; /* --fg-subtle */
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.expiry strong {
+    color: #414b57; /* --n-700 */
+    font-weight: 600;
+}
+
+.notice {
+    margin: 26px 0 0;
+    padding: 16px 18px;
+    border-left: 4px solid #b06a12; /* --warning */
+    border-radius: 10px; /* --r-md */
+    color: #5b6673; /* --fg-muted */
+}
+
+.notice-warning {
+    border-left-color: #b06a12; /* --warning */
+    background-color: #fdf6ec; /* --warning soft */
+}
+
+.notice-warning h3 {
+    color: #b06a12;
+}
+
+.notice-danger {
+    border-left-color: #c03535; /* --danger */
+    background-color: #fdf0f0; /* --danger-soft over --surface */
+}
+
+.notice-danger h3 {
+    color: #c03535;
+}
+
+.notice h3 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.notice ul {
+    margin: 0;
+    padding-left: 20px;
+}
+
+.notice li {
+    margin: 4px 0;
+    font-size: 14px;
+    line-height: 1.6;
+}
+
+.footer {
+    padding: 22px 24px;
+    background-color: #f7f8fa; /* --page */
+    border-top: 1px solid #d6dde5; /* --line */
+    color: #6a7583; /* --fg-subtle */
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.footer p {
+    margin: 4px 0;
+}
+
+@media only screen and (max-width: 600px) {
+    .email-shell-cell {
+        padding: 0;
+    }
+
+    .container {
+        width: 100% !important;
+        border-left: 0;
+        border-right: 0;
+        border-radius: 0;
+    }
+
+    .header {
+        padding: 28px 20px 24px;
+    }
+
+    .header h1 {
+        font-size: 23px;
+    }
+
+    .content {
+        padding: 28px 20px 24px;
+    }
+
+    .code-box {
+        padding: 20px 12px;
+    }
+
+    .code {
+        font-size: 28px;
+        letter-spacing: 4px;
+    }
+
+    .notice {
+        padding: 14px 16px;
+    }
+
+    .footer {
+        padding: 20px 16px;
+    }
+}
