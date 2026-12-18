@@ -70,9 +70,7 @@ class Language(IntEnum):
     OTHER = 14
 
 
-# Search uses upstream IDs. The persisted Language enum has the two names reversed.
 _SEARCH_LANGUAGE_IDS = {language.name.lower(): language.value for language in Language}
-_SEARCH_LANGUAGE_IDS.update(spanish=10, italian=11)
 
 
 def _parse_search_language(v: Any) -> Any:
