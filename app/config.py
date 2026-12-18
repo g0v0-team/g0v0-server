@@ -243,7 +243,7 @@ class Settings(BaseSettings):
     # Serve the images the changelog entries and the news posts link (`/content/images/...`).
     enable_content_images: Annotated[bool, Field(default=True), "content"]
     # Repository holding the changelog builds and the news posts, see `app.service.content`.
-    content_repository: Annotated[str, Field(default="GooGuTeam/g0v0-news"), "content"]
+    content_repository: Annotated[str, Field(default="g0v0-team/g0v0-news"), "content"]
     content_branch: Annotated[str, Field(default="main"), "content"]
     changelog_content_root: Annotated[str, Field(default="changelog"), "content"]
     news_content_root: Annotated[str, Field(default="news"), "content"]
@@ -287,7 +287,7 @@ class Settings(BaseSettings):
     check_client_version: Annotated[bool, Field(default=True), "anticheat"]
     client_version_urls: Annotated[
         list[str],
-        Field(default=["https://raw.githubusercontent.com/GooGuTeam/g0v0-client-versions/main/version_list.json"]),
+        Field(default=["https://raw.githubusercontent.com/g0v0-team/g0v0-client-versions/main/version_list.json"]),
         "anticheat",
     ]
 

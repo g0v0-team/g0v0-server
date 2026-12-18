@@ -184,8 +184,8 @@ g0v0-server is not just a score server. It implements most of the osu! website f
 
 If you want to develop this or to run another instance, please check our [documentation](https://docs.g0v0.top/). If you are confused about this project, welcome to our [Discord server](https://discord.gg/AhzJXXWYfF) to seek answers.
 
-g0v0-server is developed by [GooGuTeam](https://github.com/GooGuTeam) and licensed under **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. Any derivative work, modification, or deployment **MUST** clearly and prominently attribute the original authors:
-> GooGuTeam - https://github.com/GooGuTeam/g0v0-server
+g0v0-server is developed by [GooGuTeam](https://github.com/g0v0-team) and licensed under **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. Any derivative work, modification, or deployment **MUST** clearly and prominently attribute the original authors:
+> GooGuTeam - https://github.com/g0v0-team/g0v0-server
 
 ## Endpoint Specifications
 

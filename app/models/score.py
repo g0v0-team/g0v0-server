@@ -11,7 +11,7 @@ from .mods import API_MODS, APIMod
 from pydantic import BaseModel, Field, ValidationInfo, field_serializer, field_validator
 
 VersionEntry = TypedDict("VersionEntry", {"latest-version": str, "versions": dict[str, str]})
-DOWNLOAD_URL = "https://github.com/GooGuTeam/custom-rulesets/releases/tag/{version}"
+DOWNLOAD_URL = "https://github.com/g0v0-team/custom-rulesets/releases/tag/{version}"
 
 if TYPE_CHECKING:
     from app.database import Score

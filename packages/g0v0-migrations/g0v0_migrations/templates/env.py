@@ -32,7 +32,7 @@ target_metadata = SQLModel.metadata
 PLUGIN_NAME = "<name_placeholder>"
 if PLUGIN_NAME == "":
     raise ValueError(
-        "PLUGIN_NAME cannot be an empty string, please report a bug to developers: https://github.com/GooGuTeam/g0v0-server/issues"
+        "PLUGIN_NAME cannot be an empty string, please report a bug to developers: https://github.com/g0v0-team/g0v0-server/issues"
     )
 ALEMBIC_VERSION_TABLE_NAME = f"{PLUGIN_NAME}_alembic_version"
 

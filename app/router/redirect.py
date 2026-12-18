@@ -56,7 +56,7 @@ redirect_api_router = APIRouter(prefix="/api", include_in_schema=False)
 @redirect_api_router.get("/v1/get_player_info")
 @redirect_api_router.get("/v1/get_player_count")
 async def redirect_bancho_py_api(request: Request):
-    """Redirect legacy v1 Public API paths to the bancho.py API provided by [plugin](https://github.com/GooGuTeam/g0v0-plugins/tree/main/banchopy_api).
+    """Redirect legacy v1 Public API paths to the bancho.py API provided by [plugin](https://github.com/g0v0-team/g0v0-plugins/tree/main/banchopy_api).
 
     Handles legacy API paths like /api/v1/get_player_info and redirects them
     to the corresponding endpoints in the banchopy_api plugin.

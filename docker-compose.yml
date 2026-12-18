@@ -58,7 +58,7 @@ services:
       - osu-network
 
   realtime:
-    image: ghcr.io/googuteam/g0v0.server.realtime:main
+    image: ghcr.io/g0v0-team/g0v0.server.realtime:main
     environment:
       - ASPNETCORE_URLS=http://0.0.0.0:8080
     env_file:
@@ -102,7 +102,7 @@ services:
     command: redis-server --appendonly yes
 
   performance-server:
-    image: ghcr.io/googuteam/osu-performance-server:latest
+    image: ghcr.io/g0v0-team/osu-performance-server:latest
     container_name: performance_server
     environment:
       - SAVE_BEATMAP_FILES=false
