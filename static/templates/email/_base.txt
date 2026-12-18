@@ -1,0 +1,16 @@
+{{ messages.greeting }}
+
+{{ messages.message }}
+
+{{ messages.code_label }}{{ code }}
+
+{{ messages.expiry_before }}{{ messages.expiry_minutes }}{{ messages.expiry_after }}
+
+{{ messages.notice.title }}
+{% for item in messages.notice['items'] %}
+- {{ item }}
+{% endfor %}
+
+---
+{{ messages.footer.copyright }}
+{{ messages.footer.note }}

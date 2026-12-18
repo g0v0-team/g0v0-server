@@ -12,7 +12,7 @@ CHANGES = {
         "Realtime as our realtime game server.\nAnd the original spectator-server will no longer be used.\n"
         "View https://docs.g0v0.top/lazer/deploy/migrate-from-spectator-server.html "
         "to migrate from the original spectator-server.\n"
-        "Pull Request: https://github.com/GooGuTeam/g0v0-server/pull/208",
+        "Pull Request: https://github.com/g0v0-team/g0v0-server/pull/208",
     )
 }
 
