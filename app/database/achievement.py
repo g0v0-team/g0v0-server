@@ -126,6 +126,10 @@ async def process_achievements(
     score = await session.get(Score, score_id, options=[joinedload(Score.beatmap)])
     if not score:
         return []
+    # session.get() ignores loader options on an identity-map hit. The caller may
+    # have loaded Score without its beatmap relationship, so ensure it is loaded
+    # asynchronously before achievement checks access score.beatmap.
+    await score.awaitable_attrs.beatmap
     achieved = (
         await session.exec(select(UserAchievement.achievement_id).where(UserAchievement.user_id == score.user_id))
     ).all()
