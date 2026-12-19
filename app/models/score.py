@@ -303,17 +303,24 @@ class SoloScoreSubmissionInfo(BaseModel):
     @field_validator("mods", mode="after")
     @classmethod
     def validate_mods(cls, mods: list[APIMod], info: ValidationInfo):
-        incompatible_mods = set()
-        # check incompatible mods
+        ruleset_mods = API_MODS[info.data["ruleset_id"]]
+        validated: list[tuple[APIMod, set[str]]] = []
+
         for mod in mods:
-            if mod["acronym"] in settings.disable_submission_mods:
-                raise ValueError(f"Mod {mod['acronym']} is disabled for submission")
-            if mod["acronym"] in incompatible_mods:
-                raise ValueError(f"Mod {mod['acronym']} is incompatible with other mods")
-            setting_mods = API_MODS[info.data["ruleset_id"]].get(mod["acronym"])
+            acronym = mod["acronym"]
+            if acronym in settings.disable_submission_mods:
+                raise ValueError(f"Mod {acronym} is disabled for submission")
+            setting_mods = ruleset_mods.get(acronym)
             if not setting_mods:
-                raise ValueError(f"Invalid mod: {mod['acronym']}")
-            incompatible_mods.update(setting_mods["IncompatibleMods"])
+                raise ValueError(f"Invalid mod: {acronym}")
+            validated.append((mod, set(setting_mods["IncompatibleMods"])))
+
+        # Ruleset metadata may declare incompatibilities asymmetrically (and can include self),
+        # so check both directions between every pair instead of relying on input order.
+        for i, (mod, incompatible) in enumerate(validated):
+            for j, (other, _) in enumerate(validated):
+                if i != j and other["acronym"] in incompatible:
+                    raise ValueError(f"Mod {mod['acronym']} is incompatible with other mods")
         return mods
 
     @field_serializer("statistics", "maximum_statistics", when_used="json")
