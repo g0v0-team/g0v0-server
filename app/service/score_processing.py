@@ -11,6 +11,7 @@ from app.database.score import calculate_playtime, process_user
 from app.database.score_processing import score_job_now
 from app.dependencies.database import get_redis, with_db
 from app.dependencies.fetcher import get_fetcher
+from app.helpers import as_utc, bg_tasks, utcnow
 from app.log import log
 from app.models.events.score import ScoreProcessedEvent
 from app.models.notification import UserAchievementUnlock
@@ -58,8 +59,14 @@ async def process_score_job(score_id: int, stage: str) -> None:
             if score is None or user is None or score.user_id != user_id:
                 return
             redis = get_redis()
+            gamemode = score.gamemode
 
             if stage == "statistics":
+                # Score submission counts as last-seen activity.
+                activity_time = utcnow()
+                if user.last_visit is None or as_utc(activity_time) > as_utc(user.last_visit):
+                    user.last_visit = activity_time
+                    session.add(user)
                 if not score.processed:
                     beatmap = await session.get(Beatmap, score.beatmap_id)
                     if beatmap is None:
@@ -109,7 +116,6 @@ async def process_score_job(score_id: int, stage: str) -> None:
                         except ResponseError as exc:
                             if "equal or smaller" not in str(exc):
                                 raise
-                await refresh_user_cache_background(redis, user_id, score.gamemode)
                 if settings.enable_v2_ipc:
                     subscribers = await get_ipc_client().send_notice(
                         "realtime", "score_processed", {"score_id": score_id}
@@ -124,6 +130,10 @@ async def process_score_job(score_id: int, stage: str) -> None:
 
             await session.delete(job)
             await session.commit()
+        if stage == "statistics":
+            # Refresh outside the user-locked transaction to avoid self-deadlock
+            # on the lazer_users row lock.
+            bg_tasks.add_task(refresh_user_cache_background, redis, user_id, gamemode)
     except asyncio.CancelledError:
         raise
     except Exception:
