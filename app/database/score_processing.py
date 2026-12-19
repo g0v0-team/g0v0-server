@@ -8,8 +8,8 @@ from sqlmodel import JSON, BigInteger, Column, Field, ForeignKey, Index, SQLMode
 
 
 def score_job_now() -> datetime:
-    # MySQL DATETIME stores naive UTC values.
-    return utcnow().replace(tzinfo=None)
+    """Return the current UTC time for score job scheduling."""
+    return utcnow()
 
 
 class ScoreProcessingJob(SQLModel, table=True):
