@@ -4003,7 +4003,9 @@
         ],
         "IncompatibleMods": [
           "PF",
-          "C"
+          "C",
+          "AC",
+          "AT"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -4029,7 +4031,8 @@
         "IncompatibleMods": [
           "SD",
           "C",
-          "AC"
+          "AC",
+          "AT"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -4060,7 +4063,11 @@
           }
         ],
         "IncompatibleMods": [
-          "C"
+          "SD",
+          "PF",
+          "C",
+          "AC",
+          "AT"
         ],
         "RequiresConfiguration": true,
         "UserPlayable": true,
@@ -4650,7 +4657,8 @@
         "IncompatibleMods": [
           "SD",
           "PF",
-          "CN"
+          "CN",
+          "AP"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -4804,7 +4812,8 @@
         "IncompatibleMods": [
           "NF",
           "SD",
-          "CN"
+          "CN",
+          "AP"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -5076,7 +5085,8 @@
           "CN",
           "RX",
           "AP",
-          "AS"
+          "AS",
+          "RB"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": false,
@@ -5095,7 +5105,6 @@
           "NF",
           "SD",
           "PF",
-          "AT",
           "AT",
           "CN",
           "RX",
@@ -5117,7 +5126,6 @@
         "Settings": [],
         "IncompatibleMods": [
           "AT",
-          "AT",
           "CN",
           "AP"
         ],
@@ -5138,7 +5146,6 @@
           "NF",
           "SD",
           "PF",
-          "AT",
           "AT",
           "CN",
           "RX"
@@ -5262,7 +5269,6 @@
           "DC",
           "DT",
           "NC",
-          "AT",
           "AT",
           "CN",
           "WU",
