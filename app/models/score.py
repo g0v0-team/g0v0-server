@@ -303,29 +303,24 @@ class SoloScoreSubmissionInfo(BaseModel):
     @field_validator("mods", mode="after")
     @classmethod
     def validate_mods(cls, mods: list[APIMod], info: ValidationInfo):
-        ruleset_id = info.data["ruleset_id"]
-        ruleset_mods = API_MODS.get(ruleset_id)
-        if ruleset_mods is None:
-            raise ValueError(f"Invalid ruleset ID: {ruleset_id}")
+        ruleset_mods = API_MODS[info.data["ruleset_id"]]
+        validated: list[tuple[APIMod, set[str]]] = []
 
-        counts: dict[str, int] = {}
         for mod in mods:
             acronym = mod["acronym"]
             if acronym in settings.disable_submission_mods:
                 raise ValueError(f"Mod {acronym} is disabled for submission")
-            if ruleset_mods.get(acronym) is None:
+            setting_mods = ruleset_mods.get(acronym)
+            if not setting_mods:
                 raise ValueError(f"Invalid mod: {acronym}")
-            counts[acronym] = counts.get(acronym, 0) + 1
+            validated.append((mod, set(setting_mods["IncompatibleMods"])))
 
-        present = set(counts)
         # Ruleset metadata may declare incompatibilities asymmetrically (and can include self),
-        # so check both directions between every distinct acronym without pairwise truncation.
-        for acronym, count in counts.items():
-            incompatible = set(ruleset_mods[acronym]["IncompatibleMods"])
-            if incompatible & (present - {acronym}):
-                raise ValueError(f"Mod {acronym} is incompatible with other mods")
-            if count > 1 and acronym in incompatible:
-                raise ValueError(f"Mod {acronym} is incompatible with other mods")
+        # so check both directions between every pair instead of relying on input order.
+        for i, (mod, incompatible) in enumerate(validated):
+            for j, (other, _) in enumerate(validated):
+                if i != j and other["acronym"] in incompatible:
+                    raise ValueError(f"Mod {mod['acronym']} is incompatible with other mods")
         return mods
 
     @field_serializer("statistics", "maximum_statistics", when_used="json")
