@@ -10,7 +10,6 @@ from app.models.score import (
     ruleset_dll_url,
     ruleset_download_url,
     ruleset_file_info,
-    ruleset_package_url,
 )
 
 from .router import router
@@ -76,8 +75,7 @@ class GameModeVersionInfo(BaseModel):
         latest_version: Latest ruleset version.
         versions: Mapping of ruleset versions to their MD5 hashes.
         download_url: Direct release download link of the latest published ruleset file.
-        dll_url: Direct release download link of the latest standalone ruleset assembly.
-        package_url: Direct release download link of the latest resource package.
+        dll_url: Direct release download link of the latest ruleset assembly.
         file: Published file metadata of the latest version, when recorded.
     """
 
@@ -87,12 +85,7 @@ class GameModeVersionInfo(BaseModel):
     latest_version: str = Field(description="Latest ruleset version")
     versions: dict[str, str] = Field(description="Mapping of ruleset version to its MD5 hash")
     download_url: str | None = Field(description="Direct release download link of the latest published ruleset file")
-    dll_url: str | None = Field(
-        default=None, description="Direct release download link of the latest standalone ruleset assembly"
-    )
-    package_url: str | None = Field(
-        default=None, description="Direct release download link of the latest resource package"
-    )
+    dll_url: str | None = Field(default=None, description="Direct release download link of the latest ruleset assembly")
     file: GameModeVersionFileInfo | None = Field(
         default=None,
         description="Published file metadata (sha256sum, filename, size) of the latest version",
@@ -178,7 +171,6 @@ async def get_gamemode_versions() -> GameModeVersionsResponse:
                 versions=entry["versions"],
                 download_url=ruleset_download_url(mode, latest_version) if latest_version else None,
                 dll_url=ruleset_dll_url(mode, latest_version) if latest_version else None,
-                package_url=ruleset_package_url(mode, latest_version) if latest_version else None,
                 file=GameModeVersionFileInfo(
                     sha256sum=file_info["sha256sum"],
                     filename=file_info["filename"],

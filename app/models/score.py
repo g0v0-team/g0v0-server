@@ -466,29 +466,12 @@ def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
     return _ruleset_release_file_url(version, f"{assembly_name}.dll")
 
 
-def ruleset_package_url(mode: GameMode, version: str) -> str | None:
-    """Return the direct download URL of a ruleset's resource package.
-
-    Args:
-        mode: The custom game mode.
-        version: A version registered for the mode.
-
-    Returns:
-        str | None: The absolute release asset URL, or `None` when the version has no
-            published resource package.
-    """
-    file_info = ruleset_file_info(mode, version)
-    if file_info is None or not file_info["filename"].lower().endswith(".zip"):
-        return None
-    return _ruleset_release_file_url(version, file_info["filename"])
-
-
 def ruleset_download_url(mode: GameMode, version: str) -> str | None:
     """Return the download URL of the file published for a ruleset version.
 
-    Versions published with a release manifest point at the manifest's file
-    (resource package or standalone assembly); versions registered before release
-    manifests existed fall back to the standalone assembly asset.
+    Versions published with a release manifest point at the manifest's file;
+    versions registered before release manifests existed fall back to the
+    standalone assembly asset.
 
     Args:
         mode: The custom game mode.

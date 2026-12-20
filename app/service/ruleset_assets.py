@@ -16,7 +16,6 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 import uuid
-import zipfile
 
 from app.config import settings
 from app.log import service_logger
@@ -43,14 +42,9 @@ def _is_pe_assembly(data_prefix: bytes) -> bool:
     return data_prefix[:2] == b"MZ"
 
 
-def is_package_filename(filename: str) -> bool:
-    """Return whether ``filename`` names a resource package archive."""
-    return filename.lower().endswith(".zip")
-
-
 def is_release_filename(filename: str) -> bool:
     """Return whether ``filename`` is a safe published ruleset release file name."""
-    return bool(FILE_PATTERN.fullmatch(filename)) and filename.lower().endswith((".dll", ".zip"))
+    return bool(FILE_PATTERN.fullmatch(filename)) and filename.lower().endswith(".dll")
 
 
 def ruleset_release_file_cache_path(assembly_name: str, version: str, filename: str) -> Path:
@@ -132,26 +126,23 @@ class RulesetReleaseFileService:
         )
         return cache_path
 
-    def main_dll_md5(self, path: Path, *, mode: GameMode, version: str) -> str:
-        """Return the MD5 hash of the main ruleset assembly in a release file.
+    def main_dll_md5(self, path: Path, *, mode: GameMode) -> str:
+        """Return the MD5 hash of a downloaded ruleset assembly.
 
         Args:
-            path: Path of the verified release file (resource package zip or standalone DLL).
+            path: Path of the verified release DLL.
             mode: The custom game mode the file belongs to.
-            version: The ruleset version the file was published for.
 
         Returns:
-            str: Hex MD5 hash of the main ruleset assembly.
+            str: Hex MD5 hash of the ruleset assembly.
 
         Raises:
             RulesetReleaseFileError: When the mode has no known assembly name or the
-                file does not contain a valid main ruleset assembly.
+                file is not a valid ruleset assembly.
         """
         assembly_name = ruleset_assembly_name(mode)
         if assembly_name is None or not ASSEMBLY_PATTERN.fullmatch(assembly_name):
             raise RulesetReleaseFileError(f"No assembly recorded for ruleset: {mode}")
-        if is_package_filename(path.name):
-            return _package_main_assembly_md5(path, assembly_name=assembly_name, version=version)
         return _dll_file_md5(path)
 
     async def _download_and_verify(
@@ -216,49 +207,6 @@ class RulesetReleaseFileService:
             raise RulesetReleaseFileError(f"Failed to fetch {url}: {exc}") from exc
         finally:
             temporary_path.unlink(missing_ok=True)
-
-
-def _package_main_assembly_md5(path: Path, *, assembly_name: str, version: str) -> str:
-    """Hash the main ruleset assembly stored inside a resource package archive."""
-    main_path = f"{assembly_name}.dll"
-    try:
-        with zipfile.ZipFile(path) as archive:
-            try:
-                info = archive.getinfo(main_path)
-            except KeyError as exc:
-                raise RulesetReleaseFileError(
-                    f"Resource package for {assembly_name}/{version} has no {main_path}"
-                ) from exc
-            if info.file_size <= 0 or info.file_size > MAX_ASSET_SIZE:
-                raise RulesetReleaseFileError(
-                    f"Resource package main assembly for {assembly_name}/{version} has an invalid size"
-                )
-
-            md5 = hashlib.md5(usedforsecurity=False)
-            prefix = b""
-            total = 0
-            with archive.open(info) as file:
-                while chunk := file.read(CHUNK_SIZE):
-                    total += len(chunk)
-                    if total > MAX_ASSET_SIZE:
-                        raise RulesetReleaseFileError(
-                            f"Resource package main assembly for {assembly_name}/{version} is too large"
-                        )
-                    if len(prefix) < 2:
-                        prefix += chunk[: 2 - len(prefix)]
-                    md5.update(chunk)
-    except RulesetReleaseFileError:
-        raise
-    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
-        raise RulesetReleaseFileError(f"Cannot read resource package for {assembly_name}/{version}: {exc}") from exc
-
-    if total != info.file_size:
-        raise RulesetReleaseFileError(f"Resource package main assembly for {assembly_name}/{version} is truncated")
-    if not _is_pe_assembly(prefix):
-        raise RulesetReleaseFileError(
-            f"Resource package main assembly for {assembly_name}/{version} is not a PE assembly"
-        )
-    return md5.hexdigest()
 
 
 def _dll_file_md5(path: Path) -> str:

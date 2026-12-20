@@ -237,7 +237,7 @@ class RulesetReleaseService:
             path = await ruleset_release_file_service.fetch_release_file(
                 mode, version, file_info, release_tag=release_tag
             )
-            md5 = ruleset_release_file_service.main_dll_md5(path, mode=mode, version=version)
+            md5 = ruleset_release_file_service.main_dll_md5(path, mode=mode)
         except RulesetReleaseFileError as exc:
             logger.warning(f"Could not process release file for {mode}/{version}: {exc}")
             return False
