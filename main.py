@@ -34,7 +34,6 @@ from app.router import (
     lio_router,
     media_url_router,
     private_router,
-    ruleset_asset_router,
     wiki_asset_router,
 )
 from app.router.redirect import redirect_router
@@ -44,6 +43,7 @@ from app.service.client_verification_service import init_client_verification_ser
 from app.service.content import changelog_service, close_content_services, news_service
 from app.service.email_service import start_email_processor, stop_email_processor
 from app.service.redis_message_system import redis_message_system
+from app.service.ruleset_releases import ruleset_release_service
 from app.service.subscribers.user_cache import user_online_subscriber
 from app.service.wiki import close_wiki_service, wiki_service
 from app.tasks import (
@@ -139,6 +139,10 @@ async def lifespan(app: FastAPI):
 
     if settings.enable_news:
         bg_tasks.add_task(news_service.warm)
+
+    # Network access must not delay startup; the legacy static ruleset hash table
+    # already loaded above keeps serving until the release manifests are merged.
+    bg_tasks.add_task(ruleset_release_service.refresh)
 
     if not settings.enable_v2_ipc:
         startup_logger.info("Starting user online subscriber")
@@ -270,7 +274,6 @@ if settings.frontend_url is not None:
 app.include_router(file_router)
 app.include_router(auth_router)
 app.include_router(private_router)
-app.include_router(ruleset_asset_router)
 app.include_router(wiki_asset_router)
 app.include_router(content_asset_router)
 app.include_router(media_url_router)

@@ -8,7 +8,8 @@ from app.models.score import (
     RULESETS_VERSION_HASH,
     GameMode,
     ruleset_dll_url,
-    ruleset_package_info,
+    ruleset_download_url,
+    ruleset_file_info,
     ruleset_package_url,
 )
 
@@ -51,6 +52,20 @@ class GameModesResponse(BaseModel):
     enable_ap: bool = Field(description="Whether AP mode is enabled")
 
 
+class GameModeVersionFileInfo(BaseModel):
+    """Published file metadata of a registered custom ruleset version.
+
+    Attributes:
+        sha256sum: SHA-256 checksum of the published file.
+        filename: File name of the published file.
+        size: Size of the published file in bytes.
+    """
+
+    sha256sum: str = Field(description="SHA-256 checksum of the published file")
+    filename: str = Field(description="File name of the published file")
+    size: int = Field(description="Size of the published file in bytes")
+
+
 class GameModeVersionInfo(BaseModel):
     """Version and release information of a registered custom game mode.
 
@@ -60,11 +75,10 @@ class GameModeVersionInfo(BaseModel):
         readable: Human-readable game mode name.
         latest_version: Latest ruleset version.
         versions: Mapping of ruleset versions to their MD5 hashes.
-        download_url: Direct download link of the latest ruleset assembly.
-        dll_url: Direct download link of the latest ruleset assembly.
-        package_url: Download link of the latest resource package (localized satellite assemblies).
-        package_sha256: SHA-256 of the latest resource package, when recorded.
-        package_size: Size in bytes of the latest resource package, when recorded.
+        download_url: Direct release download link of the latest published ruleset file.
+        dll_url: Direct release download link of the latest standalone ruleset assembly.
+        package_url: Direct release download link of the latest resource package.
+        file: Published file metadata of the latest version, when recorded.
     """
 
     id: int = Field(description="Numeric game mode ID")
@@ -72,11 +86,17 @@ class GameModeVersionInfo(BaseModel):
     readable: str = Field(description="Human-readable game mode name")
     latest_version: str = Field(description="Latest ruleset version")
     versions: dict[str, str] = Field(description="Mapping of ruleset version to its MD5 hash")
-    download_url: str | None = Field(description="Direct download link of the latest ruleset assembly")
-    dll_url: str | None = Field(default=None, description="Direct download link of the latest ruleset assembly")
-    package_url: str | None = Field(default=None, description="Download link of the latest resource package")
-    package_sha256: str | None = Field(default=None, description="SHA-256 of the latest resource package")
-    package_size: int | None = Field(default=None, description="Size in bytes of the latest resource package")
+    download_url: str | None = Field(description="Direct release download link of the latest published ruleset file")
+    dll_url: str | None = Field(
+        default=None, description="Direct release download link of the latest standalone ruleset assembly"
+    )
+    package_url: str | None = Field(
+        default=None, description="Direct release download link of the latest resource package"
+    )
+    file: GameModeVersionFileInfo | None = Field(
+        default=None,
+        description="Published file metadata (sha256sum, filename, size) of the latest version",
+    )
 
 
 class GameModeVersionsResponse(BaseModel):
@@ -148,7 +168,7 @@ async def get_gamemode_versions() -> GameModeVersionsResponse:
     # Iterate through all registered custom game modes
     for mode, entry in RULESETS_VERSION_HASH.items():
         latest_version = entry["latest-version"]
-        package_info = ruleset_package_info(mode, latest_version) if latest_version else None
+        file_info = ruleset_file_info(mode, latest_version) if latest_version else None
         gamemodes.append(
             GameModeVersionInfo(
                 id=int(mode),
@@ -156,11 +176,16 @@ async def get_gamemode_versions() -> GameModeVersionsResponse:
                 readable=mode.readable(),
                 latest_version=latest_version,
                 versions=entry["versions"],
-                download_url=ruleset_dll_url(mode, latest_version) if latest_version else None,
+                download_url=ruleset_download_url(mode, latest_version) if latest_version else None,
                 dll_url=ruleset_dll_url(mode, latest_version) if latest_version else None,
                 package_url=ruleset_package_url(mode, latest_version) if latest_version else None,
-                package_sha256=package_info.get("sha256") if package_info else None,
-                package_size=package_info.get("size") if package_info else None,
+                file=GameModeVersionFileInfo(
+                    sha256sum=file_info["sha256sum"],
+                    filename=file_info["filename"],
+                    size=file_info["size"],
+                )
+                if file_info
+                else None,
             )
         )
 

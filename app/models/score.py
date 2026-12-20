@@ -12,9 +12,10 @@ from .mods import API_MODS, APIMod
 from pydantic import BaseModel, Field, ValidationInfo, field_serializer, field_validator
 
 
-class VersionPackageEntry(TypedDict, total=False):
+class RulesetFileEntry(TypedDict):
+    filename: str
+    sha256sum: str
     size: int
-    sha256: str
 
 
 VersionEntry = TypedDict(
@@ -23,7 +24,6 @@ VersionEntry = TypedDict(
         "latest-version": str,
         "versions": dict[str, str],
         "assembly-name": NotRequired[str],
-        "packages": NotRequired[dict[str, VersionPackageEntry]],
     },
 )
 
@@ -376,16 +376,22 @@ class LegacyReplaySoloScoreInfo(TypedDict):
 
 
 RULESETS_VERSION_HASH: dict[GameMode, VersionEntry] = {}
+RULESET_FILES: dict[GameMode, dict[str, RulesetFileEntry]] = {}
 
 
 def init_ruleset_version_hash() -> None:
+    """Load the legacy ruleset version hash table, if the file is present.
+
+    The table is kept as the baseline for compatibility with existing clients and
+    for versions published before release manifests existed. Newer versions are
+    merged in by the background release refresh.
+    """
+    RULESETS_VERSION_HASH.clear()
+    RULESET_FILES.clear()
     hash_file = STATIC_DIR / "custom_ruleset_version_hash.json"
     if not hash_file.exists():
-        if settings.check_ruleset_version:
-            raise RuntimeError("Custom ruleset version hash file is missing")
-        rulesets = {}
-    else:
-        rulesets = json.loads(hash_file.read_text(encoding="utf-8"))
+        return
+    rulesets = json.loads(hash_file.read_text(encoding="utf-8"))
     for mode_str, entry in rulesets.items():
         mode = GameMode.parse(mode_str)
         if mode is None:
@@ -411,73 +417,91 @@ def ruleset_assembly_name(mode: GameMode) -> str | None:
     return RULESET_ASSEMBLY_NAMES.get(mode)
 
 
-def ruleset_package_info(mode: GameMode, version: str) -> VersionPackageEntry | None:
-    """Return the recorded resource package metadata of a ruleset version.
+def ruleset_file_info(mode: GameMode, version: str) -> RulesetFileEntry | None:
+    """Return the release file metadata of a ruleset version.
 
     Args:
         mode: The custom game mode.
         version: The ruleset version.
 
     Returns:
-        VersionPackageEntry | None: Size and SHA-256 of the resource package, or
-            `None` when the version has no recorded package.
+        RulesetFileEntry | None: File name, SHA-256 checksum and size of the
+            published file, or `None` when the version has no release manifest
+            entry.
     """
     entry = RULESETS_VERSION_HASH.get(mode)
-    if entry is None:
+    if entry is None or version not in entry.get("versions", {}):
         return None
-    if version not in entry.get("versions", {}):
-        return None
-    package = entry.get("packages", {}).get(version)
-    if package is None or not package.get("sha256"):
-        return None
-    return package
+    return RULESET_FILES.get(mode, {}).get(version)
 
 
-def ruleset_download_base_url() -> str:
-    """Return the base URL the ruleset download routes are advertised under.
+def ruleset_release_download_base_url() -> str:
+    """Return the base URL of the release assets clients download rulesets from.
 
     Returns:
         str: Base URL without a trailing slash.
     """
-    base_url = settings.ruleset_download_base_url or str(settings.server_url)
-    return base_url.rstrip("/")
+    return settings.ruleset_release_download_base_url.rstrip("/")
 
 
-def _ruleset_asset_url(mode: GameMode, version: str, kind: str) -> str:
-    return f"{ruleset_download_base_url()}/rulesets/{quote(str(mode), safe='')}/{quote(version, safe='')}/{kind}"
+def _ruleset_release_file_url(version: str, filename: str) -> str:
+    return f"{ruleset_release_download_base_url()}/{quote(version, safe='')}/{quote(filename, safe='')}"
 
 
 def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
-    """Return the download URL of a ruleset's main assembly.
+    """Return the direct download URL of a ruleset's standalone main assembly.
 
     Args:
         mode: The custom game mode.
         version: A version registered for the mode.
 
     Returns:
-        str | None: The absolute download URL, or `None` when the version is not
+        str | None: The absolute release asset URL, or `None` when the version is not
             registered or the mode has no known assembly name.
     """
     entry = RULESETS_VERSION_HASH.get(mode)
-    if entry is None or version not in entry.get("versions", {}) or ruleset_assembly_name(mode) is None:
+    assembly_name = ruleset_assembly_name(mode)
+    if entry is None or version not in entry.get("versions", {}) or assembly_name is None:
         return None
-    return _ruleset_asset_url(mode, version, "dll")
+    return _ruleset_release_file_url(version, f"{assembly_name}.dll")
 
 
 def ruleset_package_url(mode: GameMode, version: str) -> str | None:
-    """Return the download URL of a ruleset's resource package.
+    """Return the direct download URL of a ruleset's resource package.
 
     Args:
         mode: The custom game mode.
         version: A version registered for the mode.
 
     Returns:
-        str | None: The absolute download URL, or `None` when the version has no
-            recorded resource package.
+        str | None: The absolute release asset URL, or `None` when the version has no
+            published resource package.
     """
-    if ruleset_package_info(mode, version) is None:
+    file_info = ruleset_file_info(mode, version)
+    if file_info is None or not file_info["filename"].lower().endswith(".zip"):
         return None
-    return _ruleset_asset_url(mode, version, "package")
+    return _ruleset_release_file_url(version, file_info["filename"])
+
+
+def ruleset_download_url(mode: GameMode, version: str) -> str | None:
+    """Return the download URL of the file published for a ruleset version.
+
+    Versions published with a release manifest point at the manifest's file
+    (resource package or standalone assembly); versions registered before release
+    manifests existed fall back to the standalone assembly asset.
+
+    Args:
+        mode: The custom game mode.
+        version: A version registered for the mode.
+
+    Returns:
+        str | None: The absolute release asset URL, or `None` when the version is not
+            registered.
+    """
+    file_info = ruleset_file_info(mode, version)
+    if file_info is not None:
+        return _ruleset_release_file_url(version, file_info["filename"])
+    return ruleset_dll_url(mode, version)
 
 
 class ScoreData(BaseModel):
