@@ -34,6 +34,7 @@ from app.router import (
     lio_router,
     media_url_router,
     private_router,
+    ruleset_asset_router,
     wiki_asset_router,
 )
 from app.router.redirect import redirect_router
@@ -269,6 +270,7 @@ if settings.frontend_url is not None:
 app.include_router(file_router)
 app.include_router(auth_router)
 app.include_router(private_router)
+app.include_router(ruleset_asset_router)
 app.include_router(wiki_asset_router)
 app.include_router(content_asset_router)
 app.include_router(media_url_router)

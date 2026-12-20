@@ -12,6 +12,7 @@ This module exports all API routers including:
 - Wiki asset router for wiki images
 - Content asset router for the images the changelog and the news link
 - Media URL router for the images the client loads through it
+- Ruleset asset router for custom ruleset downloads
 """
 
 from .auth import router as auth_router
@@ -26,6 +27,7 @@ from .redirect import (
     redirect_api_router as redirect_api_router,
     redirect_router as redirect_router,
 )
+from .ruleset_assets import router as ruleset_asset_router
 from .v1.router import router as api_v1_router
 from .v2.router import router as api_v2_router
 from .wiki_assets import router as wiki_asset_router
@@ -43,5 +45,6 @@ __all__ = [
     "private_router",
     "redirect_api_router",
     "redirect_router",
+    "ruleset_asset_router",
     "wiki_asset_router",
 ]
