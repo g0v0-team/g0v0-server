@@ -4,7 +4,13 @@ Provides information about all supported game modes in the system.
 """
 
 from app.config import settings
-from app.models.score import DOWNLOAD_URL, RULESETS_VERSION_HASH, GameMode
+from app.models.score import (
+    RULESETS_VERSION_HASH,
+    GameMode,
+    ruleset_dll_url,
+    ruleset_package_info,
+    ruleset_package_url,
+)
 
 from .router import router
 
@@ -54,7 +60,11 @@ class GameModeVersionInfo(BaseModel):
         readable: Human-readable game mode name.
         latest_version: Latest ruleset version.
         versions: Mapping of ruleset versions to their MD5 hashes.
-        download_url: Release link of the latest ruleset version.
+        download_url: Direct download link of the latest ruleset assembly.
+        dll_url: Direct download link of the latest ruleset assembly.
+        package_url: Download link of the latest resource package (localized satellite assemblies).
+        package_sha256: SHA-256 of the latest resource package, when recorded.
+        package_size: Size in bytes of the latest resource package, when recorded.
     """
 
     id: int = Field(description="Numeric game mode ID")
@@ -62,7 +72,11 @@ class GameModeVersionInfo(BaseModel):
     readable: str = Field(description="Human-readable game mode name")
     latest_version: str = Field(description="Latest ruleset version")
     versions: dict[str, str] = Field(description="Mapping of ruleset version to its MD5 hash")
-    download_url: str | None = Field(description="Release link of the latest ruleset version")
+    download_url: str | None = Field(description="Direct download link of the latest ruleset assembly")
+    dll_url: str | None = Field(default=None, description="Direct download link of the latest ruleset assembly")
+    package_url: str | None = Field(default=None, description="Download link of the latest resource package")
+    package_sha256: str | None = Field(default=None, description="SHA-256 of the latest resource package")
+    package_size: int | None = Field(default=None, description="Size in bytes of the latest resource package")
 
 
 class GameModeVersionsResponse(BaseModel):
@@ -117,7 +131,7 @@ async def get_gamemodes() -> GameModesResponse:
     response_model=GameModeVersionsResponse,
     tags=["Game Modes", "g0v0 API"],
     name="Get game mode versions",
-    description="Get version, hash and release link details of registered custom game modes",
+    description="Get version, hash and download link details of registered custom game modes",
 )
 async def get_gamemode_versions() -> GameModeVersionsResponse:
     """Get version information of all registered custom game modes.
@@ -134,6 +148,7 @@ async def get_gamemode_versions() -> GameModeVersionsResponse:
     # Iterate through all registered custom game modes
     for mode, entry in RULESETS_VERSION_HASH.items():
         latest_version = entry["latest-version"]
+        package_info = ruleset_package_info(mode, latest_version) if latest_version else None
         gamemodes.append(
             GameModeVersionInfo(
                 id=int(mode),
@@ -141,7 +156,11 @@ async def get_gamemode_versions() -> GameModeVersionsResponse:
                 readable=mode.readable(),
                 latest_version=latest_version,
                 versions=entry["versions"],
-                download_url=DOWNLOAD_URL.format(version=latest_version) if latest_version else None,
+                download_url=ruleset_dll_url(mode, latest_version) if latest_version else None,
+                dll_url=ruleset_dll_url(mode, latest_version) if latest_version else None,
+                package_url=ruleset_package_url(mode, latest_version) if latest_version else None,
+                package_sha256=package_info.get("sha256") if package_info else None,
+                package_size=package_info.get("size") if package_info else None,
             )
         )
 
