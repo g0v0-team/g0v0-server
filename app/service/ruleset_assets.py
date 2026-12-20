@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import Callable
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal, NoReturn, cast
@@ -76,7 +77,11 @@ class RulesetAssetService:
             return lock
 
     def _cache_path(self, assembly_name: str, version: str, asset_name: str) -> Path:
-        return Path(settings.ruleset_asset_cache_dir) / assembly_name / version / asset_name
+        cache_root = Path(settings.ruleset_asset_cache_dir).resolve()
+        full_path = os.path.normpath(str(cache_root / assembly_name / version / asset_name))
+        if not full_path.startswith(f"{cache_root}{os.sep}"):
+            raise RulesetAssetNotFoundError(f"Invalid cache path for {assembly_name}/{version}")
+        return Path(full_path)
 
     async def get_asset(self, mode: GameMode, version: str, kind: AssetKind) -> Path:
         """Return the local path of a verified ruleset asset.
@@ -152,8 +157,7 @@ class RulesetAssetService:
         upstream_base = settings.ruleset_upstream_download_base_url.rstrip("/")
         url = f"{upstream_base}/{quote(version, safe='')}/{quote(asset_name, safe='')}"
 
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = cache_path.with_name(f".{asset_name}.{uuid.uuid4().hex}.tmp")
+        temporary_path = cache_path.with_name(f".{uuid.uuid4().hex}.tmp")
         headers = {"Accept": "application/octet-stream"}
         if settings.ruleset_github_token:
             headers["Authorization"] = f"Bearer {settings.ruleset_github_token}"
@@ -163,6 +167,7 @@ class RulesetAssetService:
         size = 0
 
         try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
             async with (
                 httpx.AsyncClient(
                     follow_redirects=True,
@@ -255,107 +260,184 @@ def _validate_package_archive(
 
     try:
         with zipfile.ZipFile(path) as archive:
-            infos = archive.infolist()
-            names = [info.filename for info in infos]
-            if len(set(names)) != len(names):
-                fail("duplicate archive entries")
-            if MANIFEST_NAME not in names:
-                fail("missing manifest.json")
-
-            manifest_info = archive.getinfo(MANIFEST_NAME)
-            if manifest_info.file_size > MAX_MANIFEST_SIZE:
-                fail("manifest.json is too large")
-            try:
-                raw_manifest: Any = json.loads(archive.read(manifest_info).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                fail(f"manifest.json is not valid JSON ({exc})")
-
-            if not isinstance(raw_manifest, dict):
-                fail("manifest.json is not an object")
-            manifest = cast(dict[str, Any], raw_manifest)
-            if manifest.get("schemaVersion") != PACKAGE_SCHEMA_VERSION:
-                fail(f"unsupported schemaVersion {manifest.get('schemaVersion')!r}")
-            if manifest.get("assemblyName") != assembly_name:
-                fail(f"assemblyName {manifest.get('assemblyName')!r} does not match {assembly_name!r}")
-            if manifest.get("version") != version:
-                fail(f"version {manifest.get('version')!r} does not match {version!r}")
-
-            ruleset_id = manifest.get("rulesetId")
-            if ruleset_id is not None and (
-                not isinstance(ruleset_id, str) or ruleset_id.casefold() != str(mode).casefold()
-            ):
-                fail(f"rulesetId {ruleset_id!r} does not match {str(mode)!r}")
-
-            main_assembly = manifest.get("mainAssembly")
-            main_path = f"{assembly_name}.dll"
-            if not isinstance(main_assembly, dict):
-                fail("missing mainAssembly")
-            if main_assembly.get("path") != main_path:
-                fail(f"mainAssembly.path {main_assembly.get('path')!r} is not {main_path!r}")
-
-            resources = manifest.get("resources", [])
-            if not isinstance(resources, list):
-                fail("resources is not a list")
-
-            expected_files: dict[str, tuple[int, str]] = {}
-            main_size, main_sha256 = _package_file_entry(main_assembly, main_path, fail)
-            expected_files[main_path] = (main_size, main_sha256)
-
-            seen_cultures: set[str] = set()
-            for resource in resources:
-                if not isinstance(resource, dict):
-                    fail("resource entry is not an object")
-                culture = resource.get("culture")
-                if not isinstance(culture, str) or not CULTURE_PATTERN.fullmatch(culture):
-                    fail(f"invalid culture {culture!r}")
-                if culture.casefold() in seen_cultures:
-                    fail(f"duplicate culture {culture!r}")
-                seen_cultures.add(culture.casefold())
-
-                resource_path = f"{culture}/{assembly_name}.resources.dll"
-                if resource.get("path") != resource_path:
-                    fail(f"resource path {resource.get('path')!r} is not {resource_path!r}")
-                expected_files[resource_path] = _package_file_entry(resource, resource_path, fail)
-
+            names = [info.filename for info in archive.infolist()]
+            _check_archive_entry_names(names, fail)
+            manifest = _read_package_manifest(
+                archive,
+                mode=mode,
+                assembly_name=assembly_name,
+                version=version,
+                fail=fail,
+            )
+            expected_files = _collect_package_files(manifest, assembly_name=assembly_name, fail=fail)
             expected_names = {MANIFEST_NAME, *expected_files}
             if set(names) != expected_names:
                 unexpected = sorted(set(names) - expected_names)
                 missing = sorted(expected_names - set(names))
                 fail(f"archive entries mismatch (unexpected={unexpected}, missing={missing})")
-
-            for entry_path, (expected_size, expected_sha256) in expected_files.items():
-                info = archive.getinfo(entry_path)
-                if info.file_size != expected_size:
-                    fail(f"{entry_path} size {info.file_size} != {expected_size}")
-                if info.file_size > MAX_ASSET_SIZE:
-                    fail(f"{entry_path} is too large")
-
-                sha256 = hashlib.sha256()
-                md5 = hashlib.md5(usedforsecurity=False)
-                total = 0
-                prefix = b""
-                with archive.open(info) as file:
-                    while chunk := file.read(CHUNK_SIZE):
-                        total += len(chunk)
-                        if total > expected_size:
-                            fail(f"{entry_path} is larger than declared")
-                        if len(prefix) < 2:
-                            prefix += chunk[: 2 - len(prefix)]
-                        sha256.update(chunk)
-                        md5.update(chunk)
-
-                if total != expected_size:
-                    fail(f"{entry_path} is truncated")
-                if not _is_pe_assembly(prefix):
-                    fail(f"{entry_path} is not a PE assembly")
-                if sha256.hexdigest() != expected_sha256.lower():
-                    fail(f"{entry_path} SHA-256 mismatch")
-                if entry_path == main_path and md5.hexdigest() != expected_md5.lower():
-                    fail("main assembly MD5 does not match the registered version hash")
+            _verify_package_files(
+                archive,
+                expected_files,
+                main_path=f"{assembly_name}.dll",
+                expected_md5=expected_md5,
+                fail=fail,
+            )
     except RulesetAssetUnavailableError:
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
         fail(f"cannot read archive ({exc})")
+
+
+def _check_archive_entry_names(names: list[str], fail: Callable[[str], NoReturn]) -> None:
+    if len(set(names)) != len(names):
+        fail("duplicate archive entries")
+    if MANIFEST_NAME not in names:
+        fail("missing manifest.json")
+
+
+def _read_package_manifest(
+    archive: zipfile.ZipFile,
+    *,
+    mode: GameMode,
+    assembly_name: str,
+    version: str,
+    fail: Callable[[str], NoReturn],
+) -> dict[str, Any]:
+    manifest_info = archive.getinfo(MANIFEST_NAME)
+    if manifest_info.file_size > MAX_MANIFEST_SIZE:
+        fail("manifest.json is too large")
+    try:
+        raw_manifest: Any = json.loads(archive.read(manifest_info).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"manifest.json is not valid JSON ({exc})")
+
+    if not isinstance(raw_manifest, dict):
+        fail("manifest.json is not an object")
+    manifest = cast(dict[str, Any], raw_manifest)
+    if manifest.get("schemaVersion") != PACKAGE_SCHEMA_VERSION:
+        fail(f"unsupported schemaVersion {manifest.get('schemaVersion')!r}")
+    if manifest.get("assemblyName") != assembly_name:
+        fail(f"assemblyName {manifest.get('assemblyName')!r} does not match {assembly_name!r}")
+    if manifest.get("version") != version:
+        fail(f"version {manifest.get('version')!r} does not match {version!r}")
+
+    ruleset_id = manifest.get("rulesetId")
+    if ruleset_id is not None and (not isinstance(ruleset_id, str) or ruleset_id.casefold() != str(mode).casefold()):
+        fail(f"rulesetId {ruleset_id!r} does not match {str(mode)!r}")
+    return manifest
+
+
+def _collect_package_files(
+    manifest: dict[str, Any],
+    *,
+    assembly_name: str,
+    fail: Callable[[str], NoReturn],
+) -> dict[str, tuple[int, str]]:
+    main_assembly = manifest.get("mainAssembly")
+    main_path = f"{assembly_name}.dll"
+    if not isinstance(main_assembly, dict):
+        fail("missing mainAssembly")
+    if main_assembly.get("path") != main_path:
+        fail(f"mainAssembly.path {main_assembly.get('path')!r} is not {main_path!r}")
+
+    resources = manifest.get("resources", [])
+    if not isinstance(resources, list):
+        fail("resources is not a list")
+
+    expected_files: dict[str, tuple[int, str]] = {main_path: _package_file_entry(main_assembly, main_path, fail)}
+    seen_cultures: set[str] = set()
+    for resource in resources:
+        _add_resource_file(
+            resource,
+            assembly_name=assembly_name,
+            seen_cultures=seen_cultures,
+            expected_files=expected_files,
+            fail=fail,
+        )
+    return expected_files
+
+
+def _add_resource_file(
+    resource: Any,
+    *,
+    assembly_name: str,
+    seen_cultures: set[str],
+    expected_files: dict[str, tuple[int, str]],
+    fail: Callable[[str], NoReturn],
+) -> None:
+    if not isinstance(resource, dict):
+        fail("resource entry is not an object")
+    culture = resource.get("culture")
+    if not isinstance(culture, str) or not CULTURE_PATTERN.fullmatch(culture):
+        fail(f"invalid culture {culture!r}")
+    if culture.casefold() in seen_cultures:
+        fail(f"duplicate culture {culture!r}")
+    seen_cultures.add(culture.casefold())
+
+    resource_path = f"{culture}/{assembly_name}.resources.dll"
+    if resource.get("path") != resource_path:
+        fail(f"resource path {resource.get('path')!r} is not {resource_path!r}")
+    expected_files[resource_path] = _package_file_entry(resource, resource_path, fail)
+
+
+def _verify_package_files(
+    archive: zipfile.ZipFile,
+    expected_files: dict[str, tuple[int, str]],
+    *,
+    main_path: str,
+    expected_md5: str,
+    fail: Callable[[str], NoReturn],
+) -> None:
+    for entry_path, (expected_size, expected_sha256) in expected_files.items():
+        _verify_package_file(
+            archive,
+            entry_path,
+            expected_size,
+            expected_sha256,
+            check_md5=entry_path == main_path,
+            expected_md5=expected_md5,
+            fail=fail,
+        )
+
+
+def _verify_package_file(
+    archive: zipfile.ZipFile,
+    entry_path: str,
+    expected_size: int,
+    expected_sha256: str,
+    *,
+    check_md5: bool,
+    expected_md5: str,
+    fail: Callable[[str], NoReturn],
+) -> None:
+    info = archive.getinfo(entry_path)
+    if info.file_size != expected_size:
+        fail(f"{entry_path} size {info.file_size} != {expected_size}")
+    if info.file_size > MAX_ASSET_SIZE:
+        fail(f"{entry_path} is too large")
+
+    sha256 = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
+    total = 0
+    prefix = b""
+    with archive.open(info) as file:
+        while chunk := file.read(CHUNK_SIZE):
+            total += len(chunk)
+            if total > expected_size:
+                fail(f"{entry_path} is larger than declared")
+            if len(prefix) < 2:
+                prefix += chunk[: 2 - len(prefix)]
+            sha256.update(chunk)
+            md5.update(chunk)
+
+    if total != expected_size:
+        fail(f"{entry_path} is truncated")
+    if not _is_pe_assembly(prefix):
+        fail(f"{entry_path} is not a PE assembly")
+    if sha256.hexdigest() != expected_sha256.lower():
+        fail(f"{entry_path} SHA-256 mismatch")
+    if check_md5 and md5.hexdigest() != expected_md5.lower():
+        fail("main assembly MD5 does not match the registered version hash")
 
 
 def _package_file_entry(entry: dict[str, Any], path: str, fail: Callable[[str], NoReturn]) -> tuple[int, str]:
