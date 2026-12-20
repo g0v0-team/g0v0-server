@@ -110,7 +110,12 @@ class RulesetReleaseFileService:
             raise RulesetReleaseFileError(f"Invalid ruleset release file name: {filename!r}")
 
         cache_path = ruleset_release_file_cache_path(assembly_name, version, filename)
-        if await asyncio.to_thread(cache_path.is_file):
+        expected_size = file_info["size"]
+        expected_sha256 = file_info["sha256sum"].lower()
+
+        # A file published under the same version and name may be replaced (for example,
+        # after rebuilding a release), so re-verify cached files against the current manifest.
+        if await asyncio.to_thread(_cached_file_matches, cache_path, expected_size, expected_sha256):
             return cache_path
 
         tag = release_tag or version
@@ -120,8 +125,8 @@ class RulesetReleaseFileService:
         await self._download_and_verify(
             url=url,
             cache_path=cache_path,
-            expected_size=file_info["size"],
-            expected_sha256=file_info["sha256sum"],
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
             description=f"{filename} for {mode}/{version}",
         )
         return cache_path
@@ -230,6 +235,20 @@ def _dll_file_md5(path: Path) -> str:
     if not _is_pe_assembly(prefix):
         raise RulesetReleaseFileError(f"Ruleset assembly {path.name} is not a PE assembly")
     return md5.hexdigest()
+
+
+def _cached_file_matches(path: Path, expected_size: int, expected_sha256: str) -> bool:
+    """Return whether a cached release file still matches the manifest metadata."""
+    try:
+        if path.stat().st_size != expected_size:
+            return False
+        sha256_digest = hashlib.sha256()
+        with path.open("rb") as file:
+            while chunk := file.read(CHUNK_SIZE):
+                sha256_digest.update(chunk)
+    except OSError:
+        return False
+    return sha256_digest.hexdigest() == expected_sha256
 
 
 ruleset_release_file_service = RulesetReleaseFileService()

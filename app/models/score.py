@@ -16,6 +16,7 @@ class RulesetFileEntry(TypedDict):
     filename: str
     sha256sum: str
     size: int
+    release_tag: NotRequired[str]
 
 
 VersionEntry = TypedDict(
@@ -44,6 +45,8 @@ class RulesetCheckResult(NamedTuple):
     def error_msg(self) -> str | None:
         if self.is_current:
             return None
+        if not self.latest_version:
+            return "Ruleset version metadata is not available."
         msg = f"Ruleset is outdated. Latest version: {self.latest_version}."
         if self.current_version:
             msg += f" Current version: {self.current_version}."
@@ -177,19 +180,28 @@ class GameMode(StrEnum):
 
         entry = RULESETS_VERSION_HASH.get(self)
         if not entry:
-            return RulesetCheckResult(True)
+            # Verification is enabled, but neither the legacy baseline nor a successful
+            # release refresh has registered this ruleset. Fail closed instead of
+            # accepting arbitrary custom ruleset assemblies.
+            return RulesetCheckResult(False)
         latest_version = entry["latest-version"]
+        versions = entry["versions"]
         current_version = None
-        for version, version_hash in entry["versions"].items():
-            if version_hash == hash:
-                current_version = version
-                break
-        is_current = current_version == latest_version
+        # Check the latest version first so an update reusing an older assembly's
+        # MD5 still counts as current.
+        is_current = versions.get(latest_version) == hash
+        if is_current:
+            current_version = latest_version
+        else:
+            for version, version_hash in versions.items():
+                if version_hash == hash:
+                    current_version = version
+                    break
         return RulesetCheckResult(
             is_current=is_current,
             latest_version=latest_version,
             current_version=current_version,
-            download_url=ruleset_dll_url(self, latest_version) if not is_current else None,
+            download_url=ruleset_download_url(self, latest_version) if not is_current else None,
         )
 
     @classmethod
@@ -384,7 +396,9 @@ def init_ruleset_version_hash() -> None:
 
     The table is kept as the baseline for compatibility with existing clients and
     for versions published before release manifests existed. Newer versions are
-    merged in by the background release refresh.
+    merged in by the background release refresh. When the file is missing the
+    registry starts empty and custom ruleset score verification fails closed until
+    the first refresh succeeds.
     """
     RULESETS_VERSION_HASH.clear()
     RULESET_FILES.clear()
@@ -426,8 +440,8 @@ def ruleset_file_info(mode: GameMode, version: str) -> RulesetFileEntry | None:
 
     Returns:
         RulesetFileEntry | None: File name, SHA-256 checksum and size of the
-            published file, or `None` when the version has no release manifest
-            entry.
+            published file (plus the release tag it was published under, when
+            recorded), or `None` when the version has no release manifest entry.
     """
     entry = RULESETS_VERSION_HASH.get(mode)
     if entry is None or version not in entry.get("versions", {}):
@@ -444,12 +458,20 @@ def ruleset_release_download_base_url() -> str:
     return settings.ruleset_release_download_base_url.rstrip("/")
 
 
-def _ruleset_release_file_url(version: str, filename: str) -> str:
-    return f"{ruleset_release_download_base_url()}/{quote(version, safe='')}/{quote(filename, safe='')}"
+def _ruleset_release_file_url(release_tag: str, filename: str) -> str:
+    return f"{ruleset_release_download_base_url()}/{quote(release_tag, safe='')}/{quote(filename, safe='')}"
+
+
+def _ruleset_file_download_url(version: str, file_info: RulesetFileEntry) -> str:
+    return _ruleset_release_file_url(file_info.get("release_tag") or version, file_info["filename"])
 
 
 def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
     """Return the direct download URL of a ruleset's standalone main assembly.
+
+    Manifest entries advertise their recorded file name and release tag.
+    Versions registered before release manifests existed fall back to the
+    conventional assembly file name under the version path.
 
     Args:
         mode: The custom game mode.
@@ -460,8 +482,13 @@ def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
             registered or the mode has no known assembly name.
     """
     entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is None or version not in entry.get("versions", {}):
+        return None
+    file_info = ruleset_file_info(mode, version)
+    if file_info is not None:
+        return _ruleset_file_download_url(version, file_info)
     assembly_name = ruleset_assembly_name(mode)
-    if entry is None or version not in entry.get("versions", {}) or assembly_name is None:
+    if assembly_name is None:
         return None
     return _ruleset_release_file_url(version, f"{assembly_name}.dll")
 
@@ -483,7 +510,7 @@ def ruleset_download_url(mode: GameMode, version: str) -> str | None:
     """
     file_info = ruleset_file_info(mode, version)
     if file_info is not None:
-        return _ruleset_release_file_url(version, file_info["filename"])
+        return _ruleset_file_download_url(version, file_info)
     return ruleset_dll_url(mode, version)
 
 

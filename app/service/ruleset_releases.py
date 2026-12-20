@@ -227,15 +227,18 @@ class RulesetReleaseService:
         release_tag: str,
         file_info: RulesetFileEntry,
     ) -> bool:
+        # The release tag is part of the download path and may differ from the manifest's
+        # $version (for example, a "v" prefix), so keep it with the registered file.
+        registered_file = cast(RulesetFileEntry, {**file_info, "release_tag": release_tag})
         existing_entry = RULESETS_VERSION_HASH.get(mode)
         existing_md5 = existing_entry.get("versions", {}).get(version) if existing_entry is not None else None
         existing_file = RULESET_FILES.get(mode, {}).get(version)
-        if existing_md5 is not None and existing_file == file_info:
+        if existing_md5 is not None and existing_file == registered_file:
             return False
 
         try:
             path = await ruleset_release_file_service.fetch_release_file(
-                mode, version, file_info, release_tag=release_tag
+                mode, version, registered_file, release_tag=release_tag
             )
             md5 = ruleset_release_file_service.main_dll_md5(path, mode=mode)
         except RulesetReleaseFileError as exc:
@@ -254,10 +257,10 @@ class RulesetReleaseService:
         assembly_name = ruleset_assembly_name(mode)
         if assembly_name is not None:
             entry["assembly-name"] = assembly_name
-        RULESET_FILES.setdefault(mode, {})[version] = file_info
-        logger.info(
-            f"Registered ruleset {mode}/{version}: {file_info['filename']} ({file_info['size']} bytes, md5 {md5})"
-        )
+        RULESET_FILES.setdefault(mode, {})[version] = registered_file
+        filename = registered_file["filename"]
+        size = registered_file["size"]
+        logger.info(f"Registered ruleset {mode}/{version}: {filename} ({size} bytes, md5 {md5})")
         return True
 
 
