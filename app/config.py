@@ -291,18 +291,22 @@ class Settings(BaseSettings):
         "anticheat",
     ]
 
-    # custom ruleset downloads
-    # Base URL the `/rulesets/...` download routes are advertised under. Empty uses `server_url`.
-    ruleset_download_base_url: Annotated[str, Field(default=""), "ruleset"]
-    # Release mirror the ruleset DLL and resource packages are fetched from on cache misses.
-    ruleset_upstream_download_base_url: Annotated[
+    # custom rulesets
+    # Base URL of the release assets clients download ruleset files from.
+    ruleset_release_download_base_url: Annotated[
         str,
         Field(default="https://github.com/g0v0-team/custom-rulesets/releases/download"),
         "ruleset",
     ]
+    # Cache directory for release files fetched to derive the main assembly version hash.
     ruleset_asset_cache_dir: Annotated[str, Field(default="./storage/ruleset-assets"), "ruleset"]
     ruleset_github_token: Annotated[str, Field(default=""), "ruleset"]
     ruleset_request_timeout_seconds: Annotated[float, Field(default=30.0), "ruleset"]
+    # GitHub repository whose releases carry the ruleset manifest.json files.
+    ruleset_release_repository: Annotated[str, Field(default="g0v0-team/custom-rulesets"), "ruleset"]
+    ruleset_release_api_base_url: Annotated[str, Field(default="https://api.github.com"), "ruleset"]
+    # How often release manifests are fetched to merge newly published ruleset versions.
+    ruleset_release_refresh_seconds: Annotated[int, Field(default=3600), "ruleset"]
 
     # storage
     storage_service: Annotated[StorageServiceType, Field(default=StorageServiceType.LOCAL), "storage"]
