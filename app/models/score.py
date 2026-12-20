@@ -1,7 +1,8 @@
 from datetime import datetime
 from enum import Enum, StrEnum
 import json
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+from urllib.parse import quote
 
 from app.config import settings
 from app.path import STATIC_DIR
@@ -10,8 +11,21 @@ from .mods import API_MODS, APIMod
 
 from pydantic import BaseModel, Field, ValidationInfo, field_serializer, field_validator
 
-VersionEntry = TypedDict("VersionEntry", {"latest-version": str, "versions": dict[str, str]})
-DOWNLOAD_URL = "https://github.com/g0v0-team/custom-rulesets/releases/tag/{version}"
+
+class VersionPackageEntry(TypedDict, total=False):
+    size: int
+    sha256: str
+
+
+VersionEntry = TypedDict(
+    "VersionEntry",
+    {
+        "latest-version": str,
+        "versions": dict[str, str],
+        "assembly-name": NotRequired[str],
+        "packages": NotRequired[dict[str, VersionPackageEntry]],
+    },
+)
 
 if TYPE_CHECKING:
     from app.database import Score
@@ -123,6 +137,7 @@ class GameMode(StrEnum):
             GameMode.FRUITS,
             GameMode.MANIA,
             GameMode.OSURX,
+            GameMode.OSUAP,
             GameMode.TAIKORX,
             GameMode.FRUITSRX,
         }
@@ -174,7 +189,7 @@ class GameMode(StrEnum):
             is_current=is_current,
             latest_version=latest_version,
             current_version=current_version,
-            download_url=DOWNLOAD_URL.format(version=latest_version) if not is_current else None,
+            download_url=ruleset_dll_url(self, latest_version) if not is_current else None,
         )
 
     @classmethod
@@ -185,6 +200,16 @@ class GameMode(StrEnum):
             return cls[v.upper()]
         except (KeyError, ValueError):
             return None
+
+
+# Assembly names of the custom rulesets, used when the metadata does not record them itself.
+RULESET_ASSEMBLY_NAMES: dict[GameMode, str] = {
+    GameMode.SENTAKKI: "osu.Game.Rulesets.Sentakki",
+    GameMode.TAU: "osu.Game.Rulesets.Tau",
+    GameMode.RUSH: "osu.Game.Rulesets.Rush",
+    GameMode.HISHIGATA: "osu.Game.Rulesets.Hishigata",
+    GameMode.SOYOKAZE: "osu.Game.Rulesets.Soyokaze",
+}
 
 
 class Rank(StrEnum):
@@ -366,6 +391,93 @@ def init_ruleset_version_hash() -> None:
         if mode is None:
             continue
         RULESETS_VERSION_HASH[mode] = entry
+
+
+def ruleset_assembly_name(mode: GameMode) -> str | None:
+    """Return the assembly short name of a registered custom ruleset.
+
+    Args:
+        mode: The custom game mode.
+
+    Returns:
+        str | None: The full assembly name (for example `osu.Game.Rulesets.Tau`), or
+            `None` when the mode has no registered ruleset assembly.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is not None:
+        assembly_name = entry.get("assembly-name")
+        if assembly_name:
+            return assembly_name
+    return RULESET_ASSEMBLY_NAMES.get(mode)
+
+
+def ruleset_package_info(mode: GameMode, version: str) -> VersionPackageEntry | None:
+    """Return the recorded resource package metadata of a ruleset version.
+
+    Args:
+        mode: The custom game mode.
+        version: The ruleset version.
+
+    Returns:
+        VersionPackageEntry | None: Size and SHA-256 of the resource package, or
+            `None` when the version has no recorded package.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is None:
+        return None
+    if version not in entry.get("versions", {}):
+        return None
+    package = entry.get("packages", {}).get(version)
+    if package is None or not package.get("sha256"):
+        return None
+    return package
+
+
+def ruleset_download_base_url() -> str:
+    """Return the base URL the ruleset download routes are advertised under.
+
+    Returns:
+        str: Base URL without a trailing slash.
+    """
+    base_url = settings.ruleset_download_base_url or str(settings.server_url)
+    return base_url.rstrip("/")
+
+
+def _ruleset_asset_url(mode: GameMode, version: str, kind: str) -> str:
+    return f"{ruleset_download_base_url()}/rulesets/{quote(str(mode), safe='')}/{quote(version, safe='')}/{kind}"
+
+
+def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
+    """Return the download URL of a ruleset's main assembly.
+
+    Args:
+        mode: The custom game mode.
+        version: A version registered for the mode.
+
+    Returns:
+        str | None: The absolute download URL, or `None` when the version is not
+            registered or the mode has no known assembly name.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is None or version not in entry.get("versions", {}) or ruleset_assembly_name(mode) is None:
+        return None
+    return _ruleset_asset_url(mode, version, "dll")
+
+
+def ruleset_package_url(mode: GameMode, version: str) -> str | None:
+    """Return the download URL of a ruleset's resource package.
+
+    Args:
+        mode: The custom game mode.
+        version: A version registered for the mode.
+
+    Returns:
+        str | None: The absolute download URL, or `None` when the version has no
+            recorded resource package.
+    """
+    if ruleset_package_info(mode, version) is None:
+        return None
+    return _ruleset_asset_url(mode, version, "package")
 
 
 class ScoreData(BaseModel):
