@@ -1,11 +1,9 @@
 from datetime import datetime
 from enum import Enum, StrEnum
-import json
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import quote
 
 from app.config import settings
-from app.path import STATIC_DIR
 
 from .mods import API_MODS, APIMod
 
@@ -188,13 +186,14 @@ class GameMode(StrEnum):
         versions = entry["versions"]
         current_version = None
         # Check the latest version first so an update reusing an older assembly's
-        # MD5 still counts as current.
-        is_current = versions.get(latest_version) == hash
+        # SHA-256 still counts as current.
+        expected_hash = hash.strip().lower()
+        is_current = versions.get(latest_version) == expected_hash
         if is_current:
             current_version = latest_version
         else:
             for version, version_hash in versions.items():
-                if version_hash == hash:
+                if version_hash == expected_hash:
                     current_version = version
                     break
         return RulesetCheckResult(
@@ -391,26 +390,15 @@ RULESETS_VERSION_HASH: dict[GameMode, VersionEntry] = {}
 RULESET_FILES: dict[GameMode, dict[str, RulesetFileEntry]] = {}
 
 
-def init_ruleset_version_hash() -> None:
-    """Load the legacy ruleset version hash table, if the file is present.
+def init_ruleset_registries() -> None:
+    """Clear the in-memory custom ruleset registries.
 
-    The table is kept as the baseline for compatibility with existing clients and
-    for versions published before release manifests existed. Newer versions are
-    merged in by the background release refresh. When the file is missing the
-    registry starts empty and custom ruleset score verification fails closed until
-    the first refresh succeeds.
+    Version hashes and published file metadata are merged from release manifests
+    by the background refresh. Until the first refresh succeeds, custom ruleset
+    score verification fails closed.
     """
     RULESETS_VERSION_HASH.clear()
     RULESET_FILES.clear()
-    hash_file = STATIC_DIR / "custom_ruleset_version_hash.json"
-    if not hash_file.exists():
-        return
-    rulesets = json.loads(hash_file.read_text(encoding="utf-8"))
-    for mode_str, entry in rulesets.items():
-        mode = GameMode.parse(mode_str)
-        if mode is None:
-            continue
-        RULESETS_VERSION_HASH[mode] = entry
 
 
 def ruleset_assembly_name(mode: GameMode) -> str | None:

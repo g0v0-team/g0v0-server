@@ -73,7 +73,7 @@ class GameModeVersionInfo(BaseModel):
         name: Game mode name.
         readable: Human-readable game mode name.
         latest_version: Latest ruleset version.
-        versions: Mapping of ruleset versions to their MD5 hashes.
+        versions: Mapping of ruleset versions to the SHA-256 checksums of their published files.
         download_url: Direct release download link of the latest published ruleset file.
         dll_url: Direct release download link of the latest ruleset assembly.
         file: Published file metadata of the latest version, when recorded.
@@ -83,7 +83,7 @@ class GameModeVersionInfo(BaseModel):
     name: str = Field(description="Game mode name")
     readable: str = Field(description="Human-readable game mode name")
     latest_version: str = Field(description="Latest ruleset version")
-    versions: dict[str, str] = Field(description="Mapping of ruleset version to its MD5 hash")
+    versions: dict[str, str] = Field(description="Mapping of ruleset version to its SHA-256 checksum")
     download_url: str | None = Field(description="Direct release download link of the latest published ruleset file")
     dll_url: str | None = Field(default=None, description="Direct release download link of the latest ruleset assembly")
     file: GameModeVersionFileInfo | None = Field(

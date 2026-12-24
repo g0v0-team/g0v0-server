@@ -1,10 +1,11 @@
 """Custom ruleset release discovery and metadata merging.
 
 Periodically lists the custom rulesets GitHub releases, reads each release's
-``manifest.json`` asset and merges the described files and version hashes into
-the in-memory ruleset registries (`RULESETS_VERSION_HASH` and `RULESET_FILES`).
-The API serves those metadata as direct release download links, so clients
-download and verify ruleset files themselves without going through the server.
+``manifest.json`` asset and merges the described files and SHA-256 version hashes
+into the in-memory ruleset registries (`RULESETS_VERSION_HASH` and
+`RULESET_FILES`). The server never downloads the ruleset files themselves; the
+API serves the metadata and direct release download links so clients download
+and verify the files directly.
 """
 
 from __future__ import annotations
@@ -24,21 +25,22 @@ from app.models.score import (
     VersionEntry,
     ruleset_assembly_name,
 )
-from app.service.ruleset_assets import (
-    MAX_ASSET_SIZE,
-    VERSION_PATTERN,
-    RulesetReleaseFileError,
-    is_release_filename,
-    ruleset_release_file_service,
-)
 
 import httpx
 
 logger = service_logger("RulesetReleases")
 
 MAX_MANIFEST_SIZE = 1024 * 1024
+MAX_ASSET_SIZE = 64 * 1024 * 1024
 MAX_RELEASE_PAGES = 10
+VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._+-]+$")
+FILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def is_release_filename(filename: str) -> bool:
+    """Return whether ``filename`` is a safe published ruleset release file name."""
+    return bool(FILE_PATTERN.fullmatch(filename)) and filename.lower().endswith(".dll")
 
 
 def version_sort_key(version: str) -> tuple[int, int, int, int, str]:
@@ -165,7 +167,7 @@ class RulesetReleaseService:
                     continue
 
                 for mode, file_info in entries.items():
-                    if await self._apply_entry(mode, version, tag, file_info):
+                    if self._apply_entry(mode, version, tag, file_info):
                         updated += 1
 
             if updated:
@@ -220,7 +222,7 @@ class RulesetReleaseService:
             raise ValueError("release manifest is too large")
         return response.json()
 
-    async def _apply_entry(
+    def _apply_entry(
         self,
         mode: GameMode,
         version: str,
@@ -231,18 +233,9 @@ class RulesetReleaseService:
         # $version (for example, a "v" prefix), so keep it with the registered file.
         registered_file = cast(RulesetFileEntry, {**file_info, "release_tag": release_tag})
         existing_entry = RULESETS_VERSION_HASH.get(mode)
-        existing_md5 = existing_entry.get("versions", {}).get(version) if existing_entry is not None else None
+        existing_hash = existing_entry.get("versions", {}).get(version) if existing_entry is not None else None
         existing_file = RULESET_FILES.get(mode, {}).get(version)
-        if existing_md5 is not None and existing_file == registered_file:
-            return False
-
-        try:
-            path = await ruleset_release_file_service.fetch_release_file(
-                mode, version, registered_file, release_tag=release_tag
-            )
-            md5 = ruleset_release_file_service.main_dll_md5(path, mode=mode)
-        except RulesetReleaseFileError as exc:
-            logger.warning(f"Could not process release file for {mode}/{version}: {exc}")
+        if existing_hash == file_info["sha256sum"] and existing_file == registered_file:
             return False
 
         entry = existing_entry
@@ -250,7 +243,7 @@ class RulesetReleaseService:
             new_entry: VersionEntry = {"latest-version": "", "versions": {}}
             RULESETS_VERSION_HASH[mode] = new_entry
             entry = new_entry
-        entry["versions"][version] = md5
+        entry["versions"][version] = file_info["sha256sum"]
         latest = entry.get("latest-version", "")
         if not latest or version_sort_key(version) > version_sort_key(latest):
             entry["latest-version"] = version
@@ -260,7 +253,7 @@ class RulesetReleaseService:
         RULESET_FILES.setdefault(mode, {})[version] = registered_file
         filename = registered_file["filename"]
         size = registered_file["size"]
-        logger.info(f"Registered ruleset {mode}/{version}: {filename} ({size} bytes, md5 {md5})")
+        logger.info(f"Registered ruleset {mode}/{version}: {filename} ({size} bytes, sha256 {file_info['sha256sum']})")
         return True
 
 

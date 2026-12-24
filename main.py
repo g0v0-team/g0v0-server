@@ -22,7 +22,7 @@ from app.middleware.verify_session import VerifySessionMiddleware
 from app.models.error import RequestError
 from app.models.events.http import RequestHandledEvent, RequestReceivedEvent
 from app.models.mods import init_mods, init_ranked_mods
-from app.models.score import init_ruleset_version_hash
+from app.models.score import init_ruleset_registries
 from app.plugins import hub, manager, plugin_router
 from app.router import (
     api_v1_router,
@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
     startup_logger.info("Initializing mods, achievements and calculator")
     init_mods()
     init_ranked_mods()
-    init_ruleset_version_hash()
+    init_ruleset_registries()
     load_achievements()
     await init_calculator()
 
@@ -140,8 +140,8 @@ async def lifespan(app: FastAPI):
     if settings.enable_news:
         bg_tasks.add_task(news_service.warm)
 
-    # Network access must not delay startup; the legacy static ruleset hash table
-    # already loaded above keeps serving until the release manifests are merged.
+    # Network access must not delay startup; custom ruleset metadata is merged
+    # from the release manifests in the background.
     bg_tasks.add_task(ruleset_release_service.refresh)
 
     if not settings.enable_v2_ipc:

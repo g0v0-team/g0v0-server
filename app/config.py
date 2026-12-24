@@ -298,8 +298,6 @@ class Settings(BaseSettings):
         Field(default="https://github.com/g0v0-team/custom-rulesets/releases/download"),
         "ruleset",
     ]
-    # Cache directory for release files fetched to derive the main assembly version hash.
-    ruleset_asset_cache_dir: Annotated[str, Field(default="./storage/ruleset-assets"), "ruleset"]
     ruleset_github_token: Annotated[str, Field(default=""), "ruleset"]
     ruleset_request_timeout_seconds: Annotated[float, Field(default=30.0), "ruleset"]
     # GitHub repository whose releases carry the ruleset manifest.json files.
