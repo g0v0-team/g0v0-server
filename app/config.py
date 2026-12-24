@@ -305,6 +305,9 @@ class Settings(BaseSettings):
     ruleset_release_api_base_url: Annotated[str, Field(default="https://api.github.com"), "ruleset"]
     # How often release manifests are fetched to merge newly published ruleset versions.
     ruleset_release_refresh_seconds: Annotated[int, Field(default=3600), "ruleset"]
+    # Last successfully refreshed release metadata persisted across restarts, so score
+    # verification keeps working when GitHub is unreachable during startup.
+    ruleset_release_state_path: Annotated[str, Field(default="./storage/ruleset-releases.json"), "ruleset"]
 
     # storage
     storage_service: Annotated[StorageServiceType, Field(default=StorageServiceType.LOCAL), "storage"]

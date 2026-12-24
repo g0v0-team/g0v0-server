@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 import re
 from typing import Any, cast
 
@@ -30,6 +31,7 @@ import httpx
 
 logger = service_logger("RulesetReleases")
 
+STATE_FORMAT = 1
 MAX_MANIFEST_SIZE = 1024 * 1024
 MAX_ASSET_SIZE = 64 * 1024 * 1024
 MAX_RELEASE_PAGES = 10
@@ -113,11 +115,122 @@ def parse_release_manifest(raw: Any) -> tuple[str, dict[GameMode, RulesetFileEnt
     return version, entries
 
 
+def parse_state(raw: Any) -> list[tuple[GameMode, str, str, RulesetFileEntry]]:
+    """Parse persisted last-known-good registry metadata.
+
+    Args:
+        raw: Decoded JSON document previously written by the service.
+
+    Returns:
+        list[tuple[GameMode, str, str, RulesetFileEntry]]: Validated
+            ``(mode, version, release_tag, file_info)`` entries. Malformed
+            individual entries are skipped with a warning.
+
+    Raises:
+        ValueError: When the state document shape or format version is invalid.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("ruleset metadata state is not an object")
+    state = cast(dict[str, Any], raw)
+    if state.get("format") != STATE_FORMAT:
+        raise ValueError(f"unsupported ruleset metadata state format: {state.get('format')!r}")
+    raw_entries = state.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ValueError("ruleset metadata state entries are not a list")
+
+    parsed: list[tuple[GameMode, str, str, RulesetFileEntry]] = []
+    for raw_entry in raw_entries:
+        if not isinstance(raw_entry, dict):
+            logger.warning("Ignoring invalid persisted ruleset entry")
+            continue
+        entry = cast(dict[str, Any], raw_entry)
+        mode_key = entry.get("mode")
+        version = entry.get("version")
+        release_tag = entry.get("release_tag")
+        mode = GameMode.parse(mode_key) if isinstance(mode_key, str) else None
+        if mode is None or not mode.is_custom_ruleset():
+            logger.warning(f"Ignoring persisted ruleset entry with unknown mode {mode_key!r}")
+            continue
+        if not isinstance(version, str) or not VERSION_PATTERN.fullmatch(version):
+            logger.warning(f"Ignoring persisted ruleset entry with invalid version {version!r}")
+            continue
+        if not isinstance(release_tag, str) or not VERSION_PATTERN.fullmatch(release_tag):
+            logger.warning(f"Ignoring persisted ruleset entry with invalid release tag {release_tag!r}")
+            continue
+        file_info = _parse_file_entry(entry)
+        if file_info is None:
+            logger.warning(f"Ignoring persisted ruleset entry with invalid file metadata for {mode}/{version}")
+            continue
+        parsed.append((mode, version, release_tag, file_info))
+    return parsed
+
+
 class RulesetReleaseService:
     """Merges custom ruleset release manifests into the in-memory registries."""
 
     def __init__(self) -> None:
         self._refresh_lock = asyncio.Lock()
+
+    def load_state(self) -> int:
+        """Restore the last-known-good metadata persisted before the last shutdown.
+
+        Returns:
+            int: Number of rule set entries restored into the in-memory registries.
+        """
+        path = Path(settings.ruleset_release_state_path)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            logger.info(f"No persisted custom ruleset metadata found at {path}")
+            return 0
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Failed to read persisted custom ruleset metadata from {path}: {exc}")
+            return 0
+        try:
+            entries = parse_state(raw)
+        except ValueError as exc:
+            logger.warning(f"Ignoring invalid persisted custom ruleset metadata at {path}: {exc}")
+            return 0
+
+        restored = 0
+        for mode, version, release_tag, file_info in entries:
+            if self._apply_entry(mode, version, release_tag, file_info):
+                restored += 1
+        if restored:
+            logger.info(f"Restored {restored} custom ruleset release entries from {path}")
+        return restored
+
+    def _state_payload(self) -> dict[str, Any]:
+        entries: list[dict[str, Any]] = []
+        for mode, files in RULESET_FILES.items():
+            for version, file_info in files.items():
+                entries.append(
+                    {
+                        "mode": mode.value,
+                        "version": version,
+                        "release_tag": file_info.get("release_tag") or version,
+                        "filename": file_info["filename"],
+                        "sha256sum": file_info["sha256sum"],
+                        "size": file_info["size"],
+                    }
+                )
+        entries.sort(key=lambda entry: (str(entry["mode"]), version_sort_key(str(entry["version"]))))
+        return {"format": STATE_FORMAT, "entries": entries}
+
+    async def _persist_state(self) -> None:
+        path = Path(settings.ruleset_release_state_path)
+        payload = json.dumps(self._state_payload(), indent=2, sort_keys=True)
+        try:
+            await asyncio.to_thread(self._write_state, path, payload)
+        except OSError as exc:
+            logger.warning(f"Failed to persist custom ruleset metadata to {path}: {exc}")
+
+    @staticmethod
+    def _write_state(path: Path, payload: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(path)
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -174,6 +287,8 @@ class RulesetReleaseService:
                 logger.info(f"Custom ruleset release refresh registered {updated} new or updated entries")
             else:
                 logger.debug("Custom ruleset release refresh found no new entries")
+            if RULESET_FILES:
+                await self._persist_state()
 
     async def _fetch_releases(self, client: httpx.AsyncClient) -> list[dict[str, Any]]:
         api_base = settings.ruleset_release_api_base_url.rstrip("/")

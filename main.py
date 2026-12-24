@@ -94,6 +94,8 @@ async def lifespan(app: FastAPI):
     init_mods()
     init_ranked_mods()
     init_ruleset_registries()
+    startup_logger.info("Loading persisted custom ruleset metadata")
+    ruleset_release_service.load_state()
     load_achievements()
     await init_calculator()
 
@@ -140,8 +142,8 @@ async def lifespan(app: FastAPI):
     if settings.enable_news:
         bg_tasks.add_task(news_service.warm)
 
-    # Network access must not delay startup; custom ruleset metadata is merged
-    # from the release manifests in the background.
+    # Network access must not delay startup; the persisted metadata loaded above keeps
+    # serving until the release manifests are refreshed in the background.
     bg_tasks.add_task(ruleset_release_service.refresh)
 
     if not settings.enable_v2_ipc:

@@ -393,9 +393,9 @@ RULESET_FILES: dict[GameMode, dict[str, RulesetFileEntry]] = {}
 def init_ruleset_registries() -> None:
     """Clear the in-memory custom ruleset registries.
 
-    Version hashes and published file metadata are merged from release manifests
-    by the background refresh. Until the first refresh succeeds, custom ruleset
-    score verification fails closed.
+    Callers restore the persisted last-known-good metadata right afterwards and
+    then merge newly published metadata from the release manifests in the
+    background. Unknown hashes still fail closed.
     """
     RULESETS_VERSION_HASH.clear()
     RULESET_FILES.clear()
