@@ -291,6 +291,24 @@ class Settings(BaseSettings):
         "anticheat",
     ]
 
+    # custom rulesets
+    # Base URL of the release assets clients download ruleset files from.
+    ruleset_release_download_base_url: Annotated[
+        str,
+        Field(default="https://github.com/g0v0-team/custom-rulesets/releases/download"),
+        "ruleset",
+    ]
+    ruleset_github_token: Annotated[str, Field(default=""), "ruleset"]
+    ruleset_request_timeout_seconds: Annotated[float, Field(default=30.0), "ruleset"]
+    # GitHub repository whose releases carry the ruleset manifest.json files.
+    ruleset_release_repository: Annotated[str, Field(default="g0v0-team/custom-rulesets"), "ruleset"]
+    ruleset_release_api_base_url: Annotated[str, Field(default="https://api.github.com"), "ruleset"]
+    # How often release manifests are fetched to merge newly published ruleset versions.
+    ruleset_release_refresh_seconds: Annotated[int, Field(default=3600), "ruleset"]
+    # Last successfully refreshed release metadata persisted across restarts, so score
+    # verification keeps working when GitHub is unreachable during startup.
+    ruleset_release_state_path: Annotated[str, Field(default="./storage/ruleset-releases.json"), "ruleset"]
+
     # storage
     storage_service: Annotated[StorageServiceType, Field(default=StorageServiceType.LOCAL), "storage"]
     storage_settings: Annotated[

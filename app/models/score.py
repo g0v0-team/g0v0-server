@@ -1,17 +1,30 @@
 from datetime import datetime
 from enum import Enum, StrEnum
-import json
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+from urllib.parse import quote
 
 from app.config import settings
-from app.path import STATIC_DIR
 
 from .mods import API_MODS, APIMod
 
 from pydantic import BaseModel, Field, ValidationInfo, field_serializer, field_validator
 
-VersionEntry = TypedDict("VersionEntry", {"latest-version": str, "versions": dict[str, str]})
-DOWNLOAD_URL = "https://github.com/g0v0-team/custom-rulesets/releases/tag/{version}"
+
+class RulesetFileEntry(TypedDict):
+    filename: str
+    sha256sum: str
+    size: int
+    release_tag: NotRequired[str]
+
+
+VersionEntry = TypedDict(
+    "VersionEntry",
+    {
+        "latest-version": str,
+        "versions": dict[str, str],
+        "assembly-name": NotRequired[str],
+    },
+)
 
 if TYPE_CHECKING:
     from app.database import Score
@@ -30,6 +43,8 @@ class RulesetCheckResult(NamedTuple):
     def error_msg(self) -> str | None:
         if self.is_current:
             return None
+        if not self.latest_version:
+            return "Ruleset version metadata is not available."
         msg = f"Ruleset is outdated. Latest version: {self.latest_version}."
         if self.current_version:
             msg += f" Current version: {self.current_version}."
@@ -123,6 +138,7 @@ class GameMode(StrEnum):
             GameMode.FRUITS,
             GameMode.MANIA,
             GameMode.OSURX,
+            GameMode.OSUAP,
             GameMode.TAIKORX,
             GameMode.FRUITSRX,
         }
@@ -162,19 +178,29 @@ class GameMode(StrEnum):
 
         entry = RULESETS_VERSION_HASH.get(self)
         if not entry:
-            return RulesetCheckResult(True)
+            # Verification is enabled, but neither the legacy baseline nor a successful
+            # release refresh has registered this ruleset. Fail closed instead of
+            # accepting arbitrary custom ruleset assemblies.
+            return RulesetCheckResult(False)
         latest_version = entry["latest-version"]
+        versions = entry["versions"]
         current_version = None
-        for version, version_hash in entry["versions"].items():
-            if version_hash == hash:
-                current_version = version
-                break
-        is_current = current_version == latest_version
+        # Check the latest version first so an update reusing an older assembly's
+        # SHA-256 still counts as current.
+        expected_hash = hash.strip().lower()
+        is_current = versions.get(latest_version) == expected_hash
+        if is_current:
+            current_version = latest_version
+        else:
+            for version, version_hash in versions.items():
+                if version_hash == expected_hash:
+                    current_version = version
+                    break
         return RulesetCheckResult(
             is_current=is_current,
             latest_version=latest_version,
             current_version=current_version,
-            download_url=DOWNLOAD_URL.format(version=latest_version) if not is_current else None,
+            download_url=ruleset_download_url(self, latest_version) if not is_current else None,
         )
 
     @classmethod
@@ -185,6 +211,16 @@ class GameMode(StrEnum):
             return cls[v.upper()]
         except (KeyError, ValueError):
             return None
+
+
+# Assembly names of the custom rulesets, used when the metadata does not record them itself.
+RULESET_ASSEMBLY_NAMES: dict[GameMode, str] = {
+    GameMode.SENTAKKI: "osu.Game.Rulesets.Sentakki",
+    GameMode.TAU: "osu.Game.Rulesets.Tau",
+    GameMode.RUSH: "osu.Game.Rulesets.Rush",
+    GameMode.HISHIGATA: "osu.Game.Rulesets.Hishigata",
+    GameMode.SOYOKAZE: "osu.Game.Rulesets.Soyokaze",
+}
 
 
 class Rank(StrEnum):
@@ -351,21 +387,119 @@ class LegacyReplaySoloScoreInfo(TypedDict):
 
 
 RULESETS_VERSION_HASH: dict[GameMode, VersionEntry] = {}
+RULESET_FILES: dict[GameMode, dict[str, RulesetFileEntry]] = {}
 
 
-def init_ruleset_version_hash() -> None:
-    hash_file = STATIC_DIR / "custom_ruleset_version_hash.json"
-    if not hash_file.exists():
-        if settings.check_ruleset_version:
-            raise RuntimeError("Custom ruleset version hash file is missing")
-        rulesets = {}
-    else:
-        rulesets = json.loads(hash_file.read_text(encoding="utf-8"))
-    for mode_str, entry in rulesets.items():
-        mode = GameMode.parse(mode_str)
-        if mode is None:
-            continue
-        RULESETS_VERSION_HASH[mode] = entry
+def init_ruleset_registries() -> None:
+    """Clear the in-memory custom ruleset registries.
+
+    Callers restore the persisted last-known-good metadata right afterwards and
+    then merge newly published metadata from the release manifests in the
+    background. Unknown hashes still fail closed.
+    """
+    RULESETS_VERSION_HASH.clear()
+    RULESET_FILES.clear()
+
+
+def ruleset_assembly_name(mode: GameMode) -> str | None:
+    """Return the assembly short name of a registered custom ruleset.
+
+    Args:
+        mode: The custom game mode.
+
+    Returns:
+        str | None: The full assembly name (for example `osu.Game.Rulesets.Tau`), or
+            `None` when the mode has no registered ruleset assembly.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is not None:
+        assembly_name = entry.get("assembly-name")
+        if assembly_name:
+            return assembly_name
+    return RULESET_ASSEMBLY_NAMES.get(mode)
+
+
+def ruleset_file_info(mode: GameMode, version: str) -> RulesetFileEntry | None:
+    """Return the release file metadata of a ruleset version.
+
+    Args:
+        mode: The custom game mode.
+        version: The ruleset version.
+
+    Returns:
+        RulesetFileEntry | None: File name, SHA-256 checksum and size of the
+            published file (plus the release tag it was published under, when
+            recorded), or `None` when the version has no release manifest entry.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is None or version not in entry.get("versions", {}):
+        return None
+    return RULESET_FILES.get(mode, {}).get(version)
+
+
+def ruleset_release_download_base_url() -> str:
+    """Return the base URL of the release assets clients download rulesets from.
+
+    Returns:
+        str: Base URL without a trailing slash.
+    """
+    return settings.ruleset_release_download_base_url.rstrip("/")
+
+
+def _ruleset_release_file_url(release_tag: str, filename: str) -> str:
+    return f"{ruleset_release_download_base_url()}/{quote(release_tag, safe='')}/{quote(filename, safe='')}"
+
+
+def _ruleset_file_download_url(version: str, file_info: RulesetFileEntry) -> str:
+    return _ruleset_release_file_url(file_info.get("release_tag") or version, file_info["filename"])
+
+
+def ruleset_dll_url(mode: GameMode, version: str) -> str | None:
+    """Return the direct download URL of a ruleset's standalone main assembly.
+
+    Manifest entries advertise their recorded file name and release tag.
+    Versions registered before release manifests existed fall back to the
+    conventional assembly file name under the version path.
+
+    Args:
+        mode: The custom game mode.
+        version: A version registered for the mode.
+
+    Returns:
+        str | None: The absolute release asset URL, or `None` when the version is not
+            registered or the mode has no known assembly name.
+    """
+    entry = RULESETS_VERSION_HASH.get(mode)
+    if entry is None or version not in entry.get("versions", {}):
+        return None
+    file_info = ruleset_file_info(mode, version)
+    if file_info is not None:
+        return _ruleset_file_download_url(version, file_info)
+    assembly_name = ruleset_assembly_name(mode)
+    if assembly_name is None:
+        return None
+    return _ruleset_release_file_url(version, f"{assembly_name}.dll")
+
+
+def ruleset_download_url(mode: GameMode, version: str) -> str | None:
+    """Return the download URL of the file published for a ruleset version.
+
+    Versions published with a release manifest point at the manifest's file;
+    versions registered before release manifests existed fall back to the
+    standalone assembly asset.
+
+    Args:
+        mode: The custom game mode.
+        version: A version registered for the mode.
+
+    Returns:
+        str | None: The absolute release asset URL, or `None` when the version is not
+            registered.
+    """
+    file_info = ruleset_file_info(mode, version)
+    if file_info is not None:
+        return _ruleset_file_download_url(version, file_info)
+    return ruleset_dll_url(mode, version)
 
 
 class ScoreData(BaseModel):
