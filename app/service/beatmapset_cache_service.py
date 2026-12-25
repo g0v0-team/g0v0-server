@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from app.config import settings
 from app.database import BeatmapsetDict
-from app.helpers import safe_json_dumps, scan_keys
+from app.helpers import safe_json_dumps
 from app.log import logger
 
 from redis.asyncio import Redis
@@ -210,27 +210,6 @@ class BeatmapsetCacheService:
             logger.debug(f"Invalidated beatmap lookup cache for {beatmap_id}")
         except (ValueError, TypeError, AttributeError) as e:
             logger.error(f"Error invalidating beatmap lookup cache: {e}")
-
-    async def get_cache_stats(self) -> dict:
-        """Get cache statistics.
-
-        Returns:
-            Dictionary containing cache statistics.
-        """
-        try:
-            beatmapset_keys = await scan_keys(self.redis, "beatmapset:*")
-            lookup_keys = await scan_keys(self.redis, "beatmap_lookup:*")
-            search_keys = await scan_keys(self.redis, "beatmapset_search:*")
-
-            return {
-                "cached_beatmapsets": len(beatmapset_keys),
-                "cached_lookups": len(lookup_keys),
-                "cached_searches": len(search_keys),
-                "total_keys": len(beatmapset_keys) + len(lookup_keys) + len(search_keys),
-            }
-        except (ValueError, TypeError, AttributeError) as e:
-            logger.error(f"Error getting cache stats: {e}")
-            return {"error": str(e)}
 
 
 # Global cache service instance

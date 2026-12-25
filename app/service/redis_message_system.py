@@ -14,7 +14,7 @@ from app.database import ChatMessageDict
 from app.database.chat import ChatMessage, ChatMessageModel, MessageType
 from app.database.user import User, UserModel
 from app.dependencies.database import get_redis_message, with_db
-from app.helpers import bg_tasks, safe_json_dumps, scan_keys
+from app.helpers import bg_tasks, safe_json_dumps
 from app.log import logger
 
 
@@ -344,8 +344,6 @@ class RedisMessageSystem:
             self._batch_timer = asyncio.create_task(self._batch_persist_to_database())
             # Initialize message ID counter at startup
             bg_tasks.add_task(self._initialize_message_counter)
-            # Start periodic cleanup task
-            bg_tasks.add_task(self._periodic_cleanup)
             logger.info("Redis message system started")
 
     async def _initialize_message_counter(self):
@@ -377,69 +375,52 @@ class RedisMessageSystem:
             await self.redis.setnx("global_message_id_counter", 1000000)
 
     async def _cleanup_redis_keys(self):
-        """Clean up potentially problematic Redis keys."""
+        """Clean up channel message keys that are not sorted sets.
+
+        Writes already self-heal on access (see ``_store_to_redis``), so this
+        sweep only runs at startup. Keys are streamed with SCAN and their types
+        are checked in pipelined batches instead of paying one TYPE round trip
+        per channel.
+        """
         try:
-            # Scan all channel:*:messages keys and check types
-            keys_pattern = "channel:*:messages"
-            keys = await scan_keys(self.redis, keys_pattern)
+            wrong_type_keys: list[bytes] = []
+            batch: list[bytes] = []
 
-            fixed_count = 0
-            for key in keys:
-                try:
-                    key_type = await self.redis.type(key)
-                    if key_type == "none":
-                        # Key doesn't exist, normal case
-                        continue
-                    elif key_type != "zset":
-                        logger.warning(f"Cleaning up Redis key {key} with wrong type: {key_type}")
-                        await self.redis.delete(key)
+            async def check_batch() -> None:
+                if not batch:
+                    return
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    for key in batch:
+                        pipe.type(key)
+                    key_types = await pipe.execute()
+                for key, key_type in zip(batch, key_types, strict=True):
+                    if key_type not in ("none", "zset"):
+                        logger.warning(f"Cleaning up Redis key {key!r} with wrong type: {key_type}")
+                        wrong_type_keys.append(key)
+                batch.clear()
 
-                        # Verify deletion was successful
-                        verify_type = await self.redis.type(key)
-                        if verify_type != "none":
-                            logger.error(f"Failed to delete problematic key {key}, trying unlink...")
-                            await self.redis.unlink(key)
+            async for key in self.redis.scan_iter(match="channel:*:messages", count=500):
+                batch.append(key)
+                if len(batch) >= 500:
+                    await check_batch()
+            await check_batch()
 
-                        fixed_count += 1
-                except Exception as cleanup_error:
-                    logger.warning(f"Failed to cleanup key {key}: {cleanup_error}")
-                    # Force delete problematic key
-                    try:
-                        await self.redis.delete(key)
-                        fixed_count += 1
-                    except Exception:
-                        try:
-                            await self.redis.unlink(key)
-                            fixed_count += 1
-                        except Exception as final_error:
-                            logger.error(f"Critical: Unable to clear problematic key {key}: {final_error}")
-
-            if fixed_count > 0:
-                logger.info(f"Redis keys cleanup completed, fixed {fixed_count} keys")
-            else:
+            if not wrong_type_keys:
                 logger.debug("Redis keys cleanup completed, no issues found")
+                return
+
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for key in wrong_type_keys:
+                    pipe.unlink(key)
+                fixed_count = sum(await pipe.execute())
+
+            if fixed_count != len(wrong_type_keys):
+                logger.warning(f"Redis keys cleanup removed {fixed_count} of {len(wrong_type_keys)} wrong-typed keys")
+            else:
+                logger.info(f"Redis keys cleanup completed, fixed {fixed_count} keys")
 
         except Exception as e:
             logger.error(f"Failed to cleanup Redis keys: {e}")
-
-    async def _periodic_cleanup(self):
-        """Periodic cleanup task."""
-        while self._running:
-            try:
-                # Execute cleanup every 5 minutes
-                await asyncio.sleep(300)
-                if not self._running:
-                    break
-
-                logger.debug("Running periodic Redis keys cleanup...")
-                await self._cleanup_redis_keys()
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Periodic cleanup error: {e}")
-                # Wait 1 minute before retry on error
-                await asyncio.sleep(60)
 
     def stop(self):
         """Stop the system."""
