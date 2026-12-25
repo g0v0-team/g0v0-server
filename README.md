@@ -6,14 +6,14 @@
 > - We (GooGuTeam) are not affiliated with ppy Pty Ltd, peppy, or team osu!. This project is neither supported nor endorsed by them.
 > - **osu!** and **ppy** are registered trademarks of **ppy Pty Ltd**.
 > - Please support the original project: play on the [official servers](https://osu.ppy.sh) and consider becoming a [supporter](https://osu.ppy.sh/home/support) to help fund upstream development.
-> - For upstream issues and improvements, file issues / PRs on [upstream client repository](https://github.com/ppy/osu) or the [upstream website repository](https://github.com/ppy/osu-web) or use the [upstream feedback forum](https://osu.ppy.sh/community/forums/5), rather than contacting the upstream team about g0v0-server-specific problems. Report those to the relevant GooGuTeam repository instead.
+> - For upstream issues and improvements, file issues / PRs on [upstream client repository](https://github.com/ppy/osu) or the [upstream website repository](https://github.com/ppy/osu-web) or use the [upstream feedback forum](https://osu.ppy.sh/community/forums/5), rather than contacting the upstream team about g0v0-server-specific problems. Report those to the relevant g0v0-team repository instead.
 > - If you have not played the original game, please [download and play the official client](https://osu.ppy.sh/home/download) first. This project is not a replacement for the original.
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
-[![CodeFactor](https://www.codefactor.io/repository/github/GooGuTeam/g0v0-server/badge)](https://www.codefactor.io/repository/github/GooGuTeam/g0v0-server)
-[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/GooGuTeam/g0v0-server/main.svg)](https://results.pre-commit.ci/latest/github/GooGuTeam/g0v0-server/main)
-[![license](https://img.shields.io/github/license/GooGuTeam/g0v0-server)](./LICENSE)
+[![CodeFactor](https://www.codefactor.io/repository/github/g0v0-team/g0v0-server/badge)](https://www.codefactor.io/repository/github/g0v0-team/g0v0-server)
+[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/g0v0-team/g0v0-server/main.svg)](https://results.pre-commit.ci/latest/github/g0v0-team/g0v0-server/main)
+[![license](https://img.shields.io/github/license/g0v0-team/g0v0-server)](./LICENSE)
 [![discord](https://discordapp.com/api/guilds/1404817877504229426/widget.png?style=shield)](https://discord.gg/AhzJXXWYfF)
 [![docs](https://img.shields.io/badge/docs-latest-blue)](https://docs.g0v0.top/)
 
@@ -55,7 +55,7 @@ We provide a demo server at <https://lazer-api.g0v0.top> (frontend at <https://l
 | [hishigata](https://github.com/LumpBloom7/hishigata) |  `13`  |  `hishigata`  |           ❌            |                  ❌                   |
 | [soyokaze!](https://github.com/goodtrailer/soyokaze) |  `14`  |  `soyokaze`   |           ❌            |                  ✅                   |
 
-Visit [custom-rulesets](https://github.com/GooGuTeam/custom-rulesets/releases/latest) to download custom rulesets modified for g0v0-server.
+Visit [custom-rulesets](https://github.com/g0v0-team/custom-rulesets/releases/latest) to download custom rulesets modified for g0v0-server.
 
 ## Documentation & Quick Start
 
@@ -67,7 +67,7 @@ g0v0-server supports plugins, allowing developers to add new features to the ser
 
 ## Security
 
-Use `openssl rand -hex 32` to generate the JWT secret key to ensure server security and proper operation of the spectator server.
+Use `openssl rand -hex 32` to generate the JWT secret key to ensure server security and proper operation of the Realtime server.
 
 Use `openssl rand -hex 40` to generate the frontend secret key.
 
@@ -78,7 +78,7 @@ Use `openssl rand -hex 40` to generate the frontend secret key.
 This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**.  
 Any derivative work, modification, or deployment **MUST clearly and prominently attribute** the original authors:
 
-> **GooGuTeam - https://github.com/GooGuTeam/g0v0-server**
+> **GooGuTeam - https://github.com/g0v0-team/g0v0-server**
 
 ## Contributing
 
@@ -102,13 +102,13 @@ Thanks to all the contributors to this project! ([emoji key](https://allcontribu
 <table>
   <tbody>
     <tr>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/GooGuJiang"><img src="https://avatars.githubusercontent.com/u/74496778?v=4?s=100" width="100px;" alt="咕谷酱"/><br /><sub><b>咕谷酱</b></sub></a><br /><a href="https://github.com/GooGuTeam/g0v0-server/commits?author=GooGuJiang" title="Code">💻</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://blog.mxgame.top/"><img src="https://avatars.githubusercontent.com/u/68982190?v=4?s=100" width="100px;" alt="MingxuanGame"/><br /><sub><b>MingxuanGame</b></sub></a><br /><a href="https://github.com/GooGuTeam/g0v0-server/commits?author=MingxuanGame" title="Code">💻</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/chenjintang-shrimp"><img src="https://avatars.githubusercontent.com/u/110657724?v=4?s=100" width="100px;" alt="陈晋瑭"/><br /><sub><b>陈晋瑭</b></sub></a><br /><a href="https://github.com/GooGuTeam/g0v0-server/commits?author=chenjintang-shrimp" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/GooGuJiang"><img src="https://avatars.githubusercontent.com/u/74496778?v=4?s=100" width="100px;" alt="咕谷酱"/><br /><sub><b>咕谷酱</b></sub></a><br /><a href="https://github.com/g0v0-team/g0v0-server/commits?author=GooGuJiang" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://blog.mxgame.top/"><img src="https://avatars.githubusercontent.com/u/68982190?v=4?s=100" width="100px;" alt="MingxuanGame"/><br /><sub><b>MingxuanGame</b></sub></a><br /><a href="https://github.com/g0v0-team/g0v0-server/commits?author=MingxuanGame" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/chenjintang-shrimp"><img src="https://avatars.githubusercontent.com/u/110657724?v=4?s=100" width="100px;" alt="陈晋瑭"/><br /><sub><b>陈晋瑭</b></sub></a><br /><a href="https://github.com/g0v0-team/g0v0-server/commits?author=chenjintang-shrimp" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://4ayo.ovh"><img src="https://avatars.githubusercontent.com/u/115783539?v=4?s=100" width="100px;" alt="4ayo"/><br /><sub><b>4ayo</b></sub></a><br /><a href="#ideas-4aya" title="Ideas, Planning, & Feedback">🤔</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/kyiuu1"><img src="https://avatars.githubusercontent.com/u/188347675?v=4?s=100" width="100px;" alt="kyiuu1"/><br /><sub><b>kyiuu1</b></sub></a><br /><a href="#ideas-kyiuu1" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/CloneWith"><img src="https://avatars.githubusercontent.com/u/110881926?v=4?s=100" width="100px;" alt="复予"/><br /><sub><b>复予</b></sub></a><br /><a href="https://github.com/GooGuTeam/g0v0-server/commits?author=CloneWith" title="Code">💻</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/ShikkesoraSIM"><img src="https://avatars.githubusercontent.com/u/148418529?v=4?s=100" width="100px;" alt="Shikkesora"/><br /><sub><b>Shikkesora</b></sub></a><br /><a href="https://github.com/GooGuTeam/g0v0-server/issues?q=author%3AShikkesoraSIM" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/CloneWith"><img src="https://avatars.githubusercontent.com/u/110881926?v=4?s=100" width="100px;" alt="复予"/><br /><sub><b>复予</b></sub></a><br /><a href="https://github.com/g0v0-team/g0v0-server/commits?author=CloneWith" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/ShikkesoraSIM"><img src="https://avatars.githubusercontent.com/u/148418529?v=4?s=100" width="100px;" alt="Shikkesora"/><br /><sub><b>Shikkesora</b></sub></a><br /><a href="https://github.com/g0v0-team/g0v0-server/issues?q=author%3AShikkesoraSIM" title="Bug reports">🐛</a></td>
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/ShiruWeb"><img src="https://avatars.githubusercontent.com/u/253860104?v=4?s=100" width="100px;" alt="Shiru"/><br /><sub><b>Shiru</b></sub></a><br /><a href="#security-ShiruWeb" title="Security">🛡️</a></td>

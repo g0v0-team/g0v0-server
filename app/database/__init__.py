@@ -69,6 +69,7 @@ from .score import (
     ScoreModel,
     ScoreStatistics,
 )
+from .score_processing import ScoreProcessingJob
 from .score_token import ScoreToken, ScoreTokenResp
 from .screenshots import Screenshot
 from .search_beatmapset import SearchBeatmapsetsResp
@@ -157,6 +158,7 @@ __all__ = [
     "ScoreAround",
     "ScoreDict",
     "ScoreModel",
+    "ScoreProcessingJob",
     "ScoreStatistics",
     "ScoreToken",
     "ScoreTokenResp",

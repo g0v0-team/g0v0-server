@@ -1,7 +1,7 @@
 """Performance calculator that uses the osu-performance-server.
 
 References:
-  - https://github.com/GooGuTeam/osu-performance-server
+  - https://github.com/g0v0-team/osu-performance-server
 """
 
 import asyncio
@@ -70,7 +70,7 @@ class PerformanceServerPerformanceCalculator(BasePerformanceCalculator):
         )
 
     async def get_available_modes(self) -> AvailableModes:
-        # https://github.com/GooGuTeam/osu-performance-server#get-available_rulesets
+        # https://github.com/g0v0-team/osu-performance-server#get-available_rulesets
         if self._available_modes is not None and self._today == datetime.date.today():
             return self._available_modes
         async with self._modes_lock, AsyncClient() as client:
@@ -92,7 +92,7 @@ class PerformanceServerPerformanceCalculator(BasePerformanceCalculator):
                 raise CalculateError(f"Unknown error: {e}") from e
 
     async def calculate_performance(self, beatmap_raw: str, score: ScoreData) -> PerformanceAttributes:
-        # https://github.com/GooGuTeam/osu-performance-server#post-performance
+        # https://github.com/g0v0-team/osu-performance-server#post-performance
         hit_result_map = {
             "n300": "great",
             "n100": "ok",
@@ -141,7 +141,7 @@ class PerformanceServerPerformanceCalculator(BasePerformanceCalculator):
     async def calculate_difficulty(
         self, beatmap_raw: str, mods: list[APIMod] | None = None, gamemode: GameMode | None = None
     ) -> DifficultyAttributes:
-        # https://github.com/GooGuTeam/osu-performance-server#post-difficulty
+        # https://github.com/g0v0-team/osu-performance-server#post-difficulty
         async with AsyncClient(timeout=15) as client:
             try:
                 resp = await client.post(

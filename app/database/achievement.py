@@ -63,11 +63,14 @@ async def unlock_achievements(
     gamemode: GameMode | None = None,
     redis: Redis | None = None,
     v2_ipc: "IPCClient | None" = None,
-):
+    *,
+    commit: bool = True,
+) -> list[UserAchievementUnlock]:
     from .user import User
 
     username = (await session.exec(select(User.username).where(User.id == user_id))).one()
     now = utcnow()
+    notifications = []
     for r in achievements:
         session.add(
             UserAchievement(
@@ -76,15 +79,15 @@ async def unlock_achievements(
                 achieved_at=now,
             )
         )
+        notification = UserAchievementUnlock.init(r, user_id, gamemode)
+        notifications.append(notification)
         if redis is not None:
             await redis.publish(
                 "chat:notification",
-                UserAchievementUnlock.init(r, user_id, gamemode).model_dump_json(),
+                notification.model_dump_json(),
             )
         elif v2_ipc is not None:
-            await v2_ipc.send_notice(
-                "realtime", "new_notification", UserAchievementUnlock.init(r, user_id, gamemode).to_ipc_dump()
-            )
+            await v2_ipc.send_notice("realtime", "new_notification", notification.to_ipc_dump())
         event = Event(
             created_at=now,
             type=EventType.ACHIEVEMENT,
@@ -98,7 +101,9 @@ async def unlock_achievements(
             },
         )
         session.add(event)
-    await session.commit()
+    if commit:
+        await session.commit()
+    return notifications
 
 
 async def process_achievements(
@@ -106,7 +111,9 @@ async def process_achievements(
     score_id: int,
     redis: Redis | None = None,
     v2_ipc: "IPCClient | None" = None,
-):
+    *,
+    commit: bool = True,
+) -> list[UserAchievementUnlock]:
     """Process and award achievements for a score submission.
 
     Args:
@@ -118,7 +125,11 @@ async def process_achievements(
 
     score = await session.get(Score, score_id, options=[joinedload(Score.beatmap)])
     if not score:
-        return
+        return []
+    # session.get() ignores loader options on an identity-map hit. The caller may
+    # have loaded Score without its beatmap relationship, so ensure it is loaded
+    # asynchronously before achievement checks access score.beatmap.
+    await score.awaitable_attrs.beatmap
     achieved = (
         await session.exec(select(UserAchievement.achievement_id).where(UserAchievement.user_id == score.user_id))
     ).all()
@@ -131,4 +142,5 @@ async def process_achievements(
         if await v(session, score, score.beatmap):
             result.append(k)
     if result:
-        await unlock_achievements(session, result, score.user_id, score.gamemode, redis, v2_ipc)
+        return await unlock_achievements(session, result, score.user_id, score.gamemode, redis, v2_ipc, commit=commit)
+    return []

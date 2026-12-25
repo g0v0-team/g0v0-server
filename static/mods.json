@@ -673,9 +673,11 @@
           "RX",
           "AP",
           "SO",
+          "WG",
           "MG",
           "RP",
           "AS",
+          "DP",
           "TD"
         ],
         "RequiresConfiguration": false,
@@ -720,7 +722,15 @@
         "Name": "Relax",
         "Description": "You don't need to click. Give your clicking/tapping fingers a break from the heat of things.",
         "Type": "Automation",
-        "Settings": [],
+        "Settings": [
+          {
+            "Name": "perfect_timing",
+            "Type": "boolean",
+            "Label": "Perfect timing",
+            "Description": "Make things harder by only triggering hits precisely at objects' start times.",
+            "DefaultValue": false
+          }
+        ],
         "IncompatibleMods": [
           "AL",
           "SG",
@@ -812,6 +822,7 @@
           }
         ],
         "IncompatibleMods": [
+          "AT",
           "TR",
           "MG",
           "RP",
@@ -1300,6 +1311,7 @@
           "HD",
           "TC",
           "TP",
+          "AT",
           "TR",
           "WG",
           "SI",
@@ -2546,12 +2558,30 @@
         "AlwaysValidForSubmission": false
       },
       {
+        "Acronym": "RF",
+        "Name": "Rotten Fruits",
+        "Description": "The fruit has gone bad... dodge it!",
+        "Type": "Conversion",
+        "Settings": [],
+        "IncompatibleMods": [
+          "AT",
+          "CN"
+        ],
+        "RequiresConfiguration": false,
+        "UserPlayable": true,
+        "ValidForMultiplayer": true,
+        "ValidForFreestyleAsRequiredMod": false,
+        "ValidForMultiplayerAsFreeMod": true,
+        "AlwaysValidForSubmission": false
+      },
+      {
         "Acronym": "AT",
         "Name": "Autoplay",
         "Description": "Watch a perfect automated play through the song.",
         "Type": "Automation",
         "Settings": [],
         "IncompatibleMods": [
+          "RF",
           "CN",
           "RX",
           "MF"
@@ -2574,6 +2604,7 @@
           "SD",
           "PF",
           "AC",
+          "RF",
           "AT",
           "CN",
           "RX",
@@ -3973,6 +4004,7 @@
         "IncompatibleMods": [
           "PF",
           "C",
+          "AC",
           "AT"
         ],
         "RequiresConfiguration": false,
@@ -3999,6 +4031,7 @@
         "IncompatibleMods": [
           "SD",
           "C",
+          "AC",
           "AT"
         ],
         "RequiresConfiguration": false,
@@ -4308,6 +4341,7 @@
           "C",
           "AC",
           "NT",
+          "RX",
           "AS"
         ],
         "RequiresConfiguration": false,
@@ -4325,6 +4359,23 @@
         "Settings": [],
         "IncompatibleMods": [
           "AT"
+        ],
+        "RequiresConfiguration": false,
+        "UserPlayable": true,
+        "ValidForMultiplayer": true,
+        "ValidForFreestyleAsRequiredMod": false,
+        "ValidForMultiplayerAsFreeMod": true,
+        "AlwaysValidForSubmission": false
+      },
+      {
+        "Acronym": "RX",
+        "Name": "Relax",
+        "Description": "You don't need to click. Just hover over the notes at the right time.",
+        "Type": "Automation",
+        "Settings": [],
+        "IncompatibleMods": [
+          "AT",
+          "TD"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -4556,7 +4607,9 @@
         "Description": "Automatically applied to plays on devices with a touchscreen.",
         "Type": "System",
         "Settings": [],
-        "IncompatibleMods": [],
+        "IncompatibleMods": [
+          "RX"
+        ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
         "ValidForMultiplayer": false,
@@ -4604,7 +4657,8 @@
         "IncompatibleMods": [
           "SD",
           "PF",
-          "CN"
+          "CN",
+          "AP"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -4758,7 +4812,8 @@
         "IncompatibleMods": [
           "NF",
           "SD",
-          "CN"
+          "CN",
+          "AP"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": true,
@@ -5030,7 +5085,8 @@
           "CN",
           "RX",
           "AP",
-          "AS"
+          "AS",
+          "RB"
         ],
         "RequiresConfiguration": false,
         "UserPlayable": false,
@@ -5049,7 +5105,6 @@
           "NF",
           "SD",
           "PF",
-          "AT",
           "AT",
           "CN",
           "RX",
@@ -5071,7 +5126,6 @@
         "Settings": [],
         "IncompatibleMods": [
           "AT",
-          "AT",
           "CN",
           "AP"
         ],
@@ -5092,7 +5146,6 @@
           "NF",
           "SD",
           "PF",
-          "AT",
           "AT",
           "CN",
           "RX"
@@ -5216,7 +5269,6 @@
           "DC",
           "DT",
           "NC",
-          "AT",
           "AT",
           "CN",
           "WU",

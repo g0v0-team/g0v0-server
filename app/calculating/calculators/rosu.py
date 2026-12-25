@@ -37,7 +37,7 @@ except ImportError:
         "rosu-pp-py is not installed. "
         "Please install it.\n"
         "   Official: uv add rosu-pp-py\n"
-        "   gu: uv add git+https://github.com/GooGuTeam/gu-pp-py.git"
+        "   gu: uv add git+https://github.com/g0v0-team/gu-pp-py.git"
     )
 
 PERFORMANCE_CLASS = {

@@ -31,6 +31,7 @@ from .user_account_history import UserAccountHistory, UserAccountHistoryResp, Us
 from .user_preference import DEFAULT_ORDER, UserPreference
 
 from pydantic import field_validator
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import JSON, Column, DateTime, Field, Integer, Relationship, col, exists, func, select, text
@@ -709,6 +710,12 @@ class User(AsyncAttrs, UserModel, table=True):
     pw_bcrypt: str = Field(max_length=60)
     silence_end_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     donor_end_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    # Timestamp of the last applied presence transition, used to reject stale notices
+    # without coupling presence ordering to activity time (last_visit).
+    presence_updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql")),
+    )
 
     account_history: Mapped[list[UserAccountHistory]] = Relationship(back_populates="user")
     statistics: Mapped[list[UserStatistics]] = Relationship(back_populates="user")

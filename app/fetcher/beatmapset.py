@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from typing import Any
 
 from app.database import BeatmapsetDict, BeatmapsetModel, SearchBeatmapsetsResp
 from app.helpers import bg_tasks
@@ -129,16 +130,22 @@ class BeatmapsetFetcher(BaseFetcher):
             cache_data["nsfw"] = query.nsfw
         if query.m is not None:
             cache_data["m"] = query.m
+        if query.g is not None:
+            cache_data["g"] = query.g
         if query.c:
             cache_data["c"] = query.c
-        if query.l != "any":  # Check language default value
+        if query.l != 0:  # Check language default value
             cache_data["l"] = query.l
         if query.e:
             cache_data["e"] = query.e
         if query.r:
             cache_data["r"] = query.r
-        if query.played is not False:
+        if query.played != "any":  # Only add non-default values
             cache_data["played"] = query.played
+
+        # Add current cursor string
+        if query.cursor_string:
+            cache_data["cursor_string"] = query.cursor_string
 
         # Add cursor
         if cursor:
@@ -151,6 +158,18 @@ class BeatmapsetFetcher(BaseFetcher):
         logger.opt(colors=True).debug(f"<blue>[CacheKey]</blue> Query: {cache_data}, Hash: {cache_hash}")
 
         return f"beatmapset:search:{cache_hash}"
+
+    @staticmethod
+    def _build_search_params(query: SearchQueryModel) -> dict[str, Any]:
+        """Build upstream search query parameters.
+
+        ``exclude_defaults=True`` would drop ``nsfw=False`` since it matches the
+        model default, but osu-web falls back to the account's own setting when
+        the parameter is missing. This may cause inconsistency, so always keeping it.
+        """
+        params = query.model_dump(exclude_none=True, exclude_unset=True, exclude_defaults=True)
+        params["nsfw"] = "true" if query.nsfw else "false"
+        return params
 
     @staticmethod
     def _encode_cursor(cursor_dict: dict[str, int | float]) -> str:
@@ -234,7 +253,7 @@ class BeatmapsetFetcher(BaseFetcher):
         # Cache miss, fetch from API
         logger.debug("Cache miss, fetching from API")
 
-        params = query.model_dump(exclude_none=True, exclude_unset=True, exclude_defaults=True)
+        params = self._build_search_params(query)
 
         if query.cursor_string:
             params["cursor_string"] = query.cursor_string
@@ -329,7 +348,7 @@ class BeatmapsetFetcher(BaseFetcher):
                 await asyncio.sleep(1.5)  # 1.5 second delay
 
             # Request next page data
-            params = next_query.model_dump(exclude_none=True, exclude_unset=True, exclude_defaults=True)
+            params = self._build_search_params(next_query)
 
             for k, v in cursor.items():
                 params[f"cursor[{k}]"] = v
@@ -385,7 +404,7 @@ class BeatmapsetFetcher(BaseFetcher):
                     continue
 
                 # Request and cache
-                params = query.model_dump(exclude_none=True, exclude_unset=True, exclude_defaults=True)
+                params = self._build_search_params(query)
 
                 api_response = await self.request_api(
                     "https://osu.ppy.sh/api/v2/beatmapsets/search",

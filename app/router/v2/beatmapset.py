@@ -23,7 +23,8 @@ from app.dependencies.cache import BeatmapsetCacheService, UserCacheService
 from app.dependencies.database import Database, Redis
 from app.dependencies.fetcher import Fetcher
 from app.dependencies.geoip import IPAddress, get_geoip_helper
-from app.dependencies.user import ClientUser, get_current_user, get_optional_user
+from app.dependencies.param import BodyOrForm
+from app.dependencies.user import ClientUser, get_first_party_user, get_optional_user
 from app.helpers import api_doc, asset_proxy_response
 from app.models.beatmap import SearchQueryModel
 from app.models.error import ErrorType, RequestError
@@ -35,7 +36,7 @@ from .router import router
 
 from fastapi import (
     BackgroundTasks,
-    Body,
+    Depends,
     Form,
     HTTPException,
     Path,
@@ -45,7 +46,8 @@ from fastapi import (
 )
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from httpx import HTTPError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy.dialects.mysql import insert
 from sqlmodel import col, exists, func, select
 
 
@@ -53,11 +55,16 @@ class BeatmapsetRatingResponse(BaseModel):
     updated_rating: float
 
 
+class BeatmapsetRatingRequest(BaseModel):
+    rating: Annotated[int | None, Field(ge=1, le=10)]
+
+
 @router.get(
     "/beatmapsets/search",
     name="Search beatmapsets",
     tags=["Beatmapsets"],
     response_model=SearchBeatmapsetsResp,
+    responses={400: {"description": "The request uses a personalized search filter not supported by this server."}},
 )
 @asset_proxy_response
 async def search_beatmapset(
@@ -115,16 +122,17 @@ async def search_beatmapset(
                 except ValueError:
                     cursor[field_name] = field_value
 
-    if (
-        "recommended" in query.c
-        or len(query.r) > 0
-        or query.played
-        or "follows" in query.c
-        or "mine" in query.s
-        or "favourites" in query.s
-    ):
-        # TODO: search locally
-        return SearchBeatmapsetsResp(total=0, beatmapsets=[])
+    # These filters depend on the local user; forwarding them with the shared
+    # upstream credentials would use the wrong account's data.
+    unsupported = [value for value in ("recommended", "follows") if value in query.c]
+    if query.r:
+        unsupported.append("r")
+    if query.played != "any":
+        unsupported.append(query.played)
+    if query.s in ("mine", "favourites"):
+        unsupported.append(query.s)
+    if unsupported:
+        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"filters": ", ".join(unsupported)})
 
     # Generate hash for query and cursor for caching
     query_hash = generate_hash(query.model_dump())
@@ -364,8 +372,8 @@ async def favourite_beatmapset(
 async def rate_beatmapset(
     db: Database,
     beatmapset_id: Annotated[int, Path(..., description="Beatmapset ID")],
-    rating: Annotated[int, Body(..., embed=True, ge=1, le=10)],
-    current_user: Annotated[User, Security(get_current_user, scopes=["public"])],
+    request: Annotated[BeatmapsetRatingRequest, Depends(BodyOrForm(BeatmapsetRatingRequest))],
+    current_user: Annotated[User, Security(get_first_party_user, scopes=["*"])],
 ) -> BeatmapsetRatingResponse:
     if await current_user.is_restricted(db):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
@@ -374,31 +382,28 @@ async def rate_beatmapset(
         raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND)
 
     user_id = current_user.id
-    previous_rating = (
-        await db.exec(
-            select(BeatmapRating).where(
-                BeatmapRating.user_id == user_id,
-                BeatmapRating.beatmapset_id == beatmapset_id,
+    rating = request.rating
+    if rating is None:
+        previous_rating = await db.get(BeatmapRating, (beatmapset_id, user_id), with_for_update=True)
+        if previous_rating:
+            await db.delete(previous_rating)
+    else:
+        has_passed = await db.exec(
+            select(exists()).where(
+                Score.user_id == user_id,
+                col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
+                col(Score.passed).is_(True),
             )
         )
-    ).first()
-    has_passed_beatmap = await db.exec(
-        select(exists()).where(
-            Score.user_id == user_id,
-            col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
-            col(Score.passed).is_(True),
-        )
-    )
-    if previous_rating is not None:
-        raise RequestError(ErrorType.BEATMAPSET_HAS_BEEN_RATED)
-    if not has_passed_beatmap.first():
-        raise RequestError(ErrorType.BEATMAPSET_HAS_NOT_BEEN_PLAYED)
-
-    db.add(BeatmapRating(beatmapset_id=beatmapset_id, user_id=user_id, rating=rating))
+        if not has_passed.first():
+            raise RequestError(ErrorType.BEATMAPSET_HAS_NOT_BEEN_PLAYED)
+        vote = insert(BeatmapRating).values(beatmapset_id=beatmapset_id, user_id=user_id, rating=rating)
+        await db.exec(vote.on_duplicate_key_update(rating=rating))
     await db.commit()
 
     updated_rating = (
         await db.exec(select(func.avg(BeatmapRating.rating)).where(BeatmapRating.beatmapset_id == beatmapset_id))
     ).one()
-    hub.emit(BeatmapsetRatedEvent(user_id=user_id, beatmapset_id=beatmapset_id, rating=rating))
-    return BeatmapsetRatingResponse(updated_rating=float(updated_rating))
+    if rating is not None:
+        hub.emit(BeatmapsetRatedEvent(user_id=user_id, beatmapset_id=beatmapset_id, rating=rating))
+    return BeatmapsetRatingResponse(updated_rating=float(updated_rating or 0))

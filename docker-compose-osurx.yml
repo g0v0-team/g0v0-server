@@ -79,7 +79,7 @@ services:
     command: redis-server --appendonly yes
 
   realtime:
-    image: ghcr.io/googuteam/g0v0.server.realtime:main
+    image: ghcr.io/g0v0-team/g0v0.server.realtime:main
     environment:
       - ASPNETCORE_URLS=http://0.0.0.0:8080
     env_file:
@@ -98,6 +98,9 @@ services:
 
   nginx:
     image: nginx:1.25-alpine
+    depends_on:
+      - app
+      - realtime
     ports:
       - "8000:80"
     volumes:
@@ -106,7 +109,7 @@ services:
     networks:
       - osu-network
   performance-server:
-    image: ghcr.io/googuteam/osu-performance-server-osurx
+    image: ghcr.io/g0v0-team/osu-performance-server-osurx
     container_name: performance_server_osurx
     environment:
       - SAVE_BEATMAP_FILES=false

@@ -4,6 +4,9 @@ This module provides endpoints for managing user notifications,
 including fetching unread notifications and marking them as read.
 """
 
+from datetime import UTC, datetime
+from typing import Any
+
 from app.config import settings
 from app.database.notification import Notification, UserNotification
 from app.database.user import User
@@ -20,10 +23,64 @@ from .server import (
 )
 
 from fastapi import Body, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 from sqlmodel import col, func, select
 
 __all__ = ["chat_router"]
+
+
+class NotificationItem(BaseModel):
+    """A notification as seen by the consumer.
+
+    Attributes:
+        is_read: Read state of this user's copy of the notification.
+    """
+
+    id: int
+    name: str
+    category: str
+    created_at: datetime
+    object_type: str
+    object_id: int
+    source_user_id: int
+    details: dict[str, Any]
+    is_read: bool
+
+    @classmethod
+    def from_db(cls, user_notification: UserNotification) -> "NotificationItem":
+        """Build the response item from a user notification row.
+
+        Args:
+            user_notification: The row linking a notification to its receiver.
+
+        Returns:
+            The serialisable notification item.
+        """
+        notification = user_notification.notification
+        return cls(
+            id=notification.id,
+            # StrEnum 的 str() 就是枚举值；数据库里若存在历史遗留的普通字符串也不至于抛错。
+            name=str(notification.name),
+            category=notification.category,
+            created_at=notification.created_at,
+            object_type=notification.object_type,
+            object_id=notification.object_id,
+            source_user_id=notification.source_user_id,
+            details=notification.details,
+            is_read=user_notification.is_read,
+        )
+
+    @field_serializer("created_at")
+    def serialize_created_at(self, value: datetime) -> str:
+        """Emit an aware timestamp so browsers do not read it as local time.
+
+        Args:
+            value: Naive UTC datetime read back from the database.
+
+        Returns:
+            ISO 8601 timestamp with a UTC offset.
+        """
+        return (value if value.tzinfo is not None else value.replace(tzinfo=UTC)).isoformat()
 
 
 class NotificationResp(BaseModel):
@@ -31,13 +88,13 @@ class NotificationResp(BaseModel):
 
     Attributes:
         has_more: Whether there are more notifications to fetch.
-        notifications: List of unread notifications.
+        notifications: Notifications of the current user, newest first.
         unread_count: Total count of unread notifications.
         notification_endpoint: WebSocket endpoint URL for real-time notifications.
     """
 
     has_more: bool
-    notifications: list[Notification]
+    notifications: list[NotificationItem]
     unread_count: int
     notification_endpoint: str
 
@@ -78,7 +135,10 @@ async def get_notifications(
     )
     if max_id is not None:
         query = query.where(UserNotification.notification_id < max_id)
-    notifications = (await session.exec(query)).all()
+    page_size = 50
+    notifications = (
+        await session.exec(query.order_by(col(UserNotification.notification_id).desc()).limit(page_size + 1))
+    ).all()
     total_count = (
         await session.exec(
             select(func.count())
@@ -89,12 +149,10 @@ async def get_notifications(
             )
         )
     ).one()
-    unread_count = len(notifications)
-
     return NotificationResp(
-        has_more=unread_count < total_count,
-        notifications=[notification.notification for notification in notifications],
-        unread_count=unread_count,
+        has_more=len(notifications) > page_size,
+        notifications=[NotificationItem.from_db(notification) for notification in notifications[:page_size]],
+        unread_count=total_count,
         notification_endpoint=notification_endpoint,
     )
 
@@ -112,7 +170,7 @@ class _IdentityReq(BaseModel):
     category: str | None = None
     id: int | None = None
     object_id: int | None = None
-    object_type: int | None = None
+    object_type: str | None = None
 
 
 async def _get_notifications(
@@ -134,21 +192,26 @@ async def _get_notifications(
         col(UserNotification.is_read).is_(False),
     )
     for identity in identities:
+        # Each filter must narrow the previous one; rebuilding from ``base_query``
+        # discarded all but the last condition, so an identity carrying both
+        # object_id and object_type matched far more notifications than intended.
         query = base_query
         if identity.id is not None:
-            query = base_query.where(UserNotification.notification_id == identity.id)
+            query = query.where(UserNotification.notification_id == identity.id)
         if identity.object_id is not None:
-            query = base_query.where(
+            query = query.where(
                 col(UserNotification.notification).has(col(Notification.object_id) == identity.object_id)
             )
         if identity.object_type is not None:
-            query = base_query.where(
+            query = query.where(
                 col(UserNotification.notification).has(col(Notification.object_type) == identity.object_type)
             )
         if identity.category is not None:
-            query = base_query.where(
-                col(UserNotification.notification).has(col(Notification.category) == identity.category)
-            )
+            query = query.where(col(UserNotification.notification).has(col(Notification.category) == identity.category))
+        # An identity without any condition would match every unread notification
+        # and silently mark the whole inbox as read.
+        if query is base_query:
+            continue
         result.update({n.notification_id: n for n in await session.exec(query)})
     return list(result.values())
 

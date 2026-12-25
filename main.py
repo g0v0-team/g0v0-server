@@ -22,7 +22,7 @@ from app.middleware.verify_session import VerifySessionMiddleware
 from app.models.error import RequestError
 from app.models.events.http import RequestHandledEvent, RequestReceivedEvent
 from app.models.mods import init_mods, init_ranked_mods
-from app.models.score import init_ruleset_version_hash
+from app.models.score import init_ruleset_registries
 from app.plugins import hub, manager, plugin_router
 from app.router import (
     api_v1_router,
@@ -43,6 +43,7 @@ from app.service.client_verification_service import init_client_verification_ser
 from app.service.content import changelog_service, close_content_services, news_service
 from app.service.email_service import start_email_processor, stop_email_processor
 from app.service.redis_message_system import redis_message_system
+from app.service.ruleset_releases import ruleset_release_service
 from app.service.subscribers.user_cache import user_online_subscriber
 from app.service.wiki import close_wiki_service, wiki_service
 from app.tasks import (
@@ -92,7 +93,9 @@ async def lifespan(app: FastAPI):
     startup_logger.info("Initializing mods, achievements and calculator")
     init_mods()
     init_ranked_mods()
-    init_ruleset_version_hash()
+    init_ruleset_registries()
+    startup_logger.info("Loading persisted custom ruleset metadata")
+    ruleset_release_service.load_state()
     load_achievements()
     await init_calculator()
 
@@ -116,9 +119,9 @@ async def lifespan(app: FastAPI):
     await create_rx_statistics()
     await create_custom_ruleset_statistics()
     await calculate_user_rank(True)
+    await create_banchobot()
     await daily_challenge_job()
     await process_daily_challenge_top()
-    await create_banchobot()
 
     # services
     startup_logger.info("Starting background services")
@@ -138,6 +141,10 @@ async def lifespan(app: FastAPI):
 
     if settings.enable_news:
         bg_tasks.add_task(news_service.warm)
+
+    # Network access must not delay startup; the persisted metadata loaded above keeps
+    # serving until the release manifests are refreshed in the background.
+    bg_tasks.add_task(ruleset_release_service.refresh)
 
     if not settings.enable_v2_ipc:
         startup_logger.info("Starting user online subscriber")
@@ -184,8 +191,8 @@ g0v0-server is not just a score server. It implements most of the osu! website f
 
 If you want to develop this or to run another instance, please check our [documentation](https://docs.g0v0.top/). If you are confused about this project, welcome to our [Discord server](https://discord.gg/AhzJXXWYfF) to seek answers.
 
-g0v0-server is developed by [GooGuTeam](https://github.com/GooGuTeam) and licensed under **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. Any derivative work, modification, or deployment **MUST** clearly and prominently attribute the original authors:
-> GooGuTeam - https://github.com/GooGuTeam/g0v0-server
+g0v0-server is developed by [GooGuTeam](https://github.com/g0v0-team) and licensed under **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. Any derivative work, modification, or deployment **MUST** clearly and prominently attribute the original authors:
+> GooGuTeam - https://github.com/g0v0-team/g0v0-server
 
 ## Endpoint Specifications
 

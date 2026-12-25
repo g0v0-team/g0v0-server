@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/GooGuTeam/g0v0-server/main/static/plugin_meta_schema.json",
+  "$id": "https://raw.githubusercontent.com/g0v0-team/g0v0-server/main/static/plugin_meta_schema.json",
   "title": "PluginMeta",
   "type": "object",
   "properties": {

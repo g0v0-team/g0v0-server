@@ -243,7 +243,7 @@ class Settings(BaseSettings):
     # Serve the images the changelog entries and the news posts link (`/content/images/...`).
     enable_content_images: Annotated[bool, Field(default=True), "content"]
     # Repository holding the changelog builds and the news posts, see `app.service.content`.
-    content_repository: Annotated[str, Field(default="GooGuTeam/g0v0-news"), "content"]
+    content_repository: Annotated[str, Field(default="g0v0-team/g0v0-news"), "content"]
     content_branch: Annotated[str, Field(default="main"), "content"]
     changelog_content_root: Annotated[str, Field(default="changelog"), "content"]
     news_content_root: Annotated[str, Field(default="news"), "content"]
@@ -287,9 +287,27 @@ class Settings(BaseSettings):
     check_client_version: Annotated[bool, Field(default=True), "anticheat"]
     client_version_urls: Annotated[
         list[str],
-        Field(default=["https://raw.githubusercontent.com/GooGuTeam/g0v0-client-versions/main/version_list.json"]),
+        Field(default=["https://raw.githubusercontent.com/g0v0-team/g0v0-client-versions/main/version_list.json"]),
         "anticheat",
     ]
+
+    # custom rulesets
+    # Base URL of the release assets clients download ruleset files from.
+    ruleset_release_download_base_url: Annotated[
+        str,
+        Field(default="https://github.com/g0v0-team/custom-rulesets/releases/download"),
+        "ruleset",
+    ]
+    ruleset_github_token: Annotated[str, Field(default=""), "ruleset"]
+    ruleset_request_timeout_seconds: Annotated[float, Field(default=30.0), "ruleset"]
+    # GitHub repository whose releases carry the ruleset manifest.json files.
+    ruleset_release_repository: Annotated[str, Field(default="g0v0-team/custom-rulesets"), "ruleset"]
+    ruleset_release_api_base_url: Annotated[str, Field(default="https://api.github.com"), "ruleset"]
+    # How often release manifests are fetched to merge newly published ruleset versions.
+    ruleset_release_refresh_seconds: Annotated[int, Field(default=3600), "ruleset"]
+    # Last successfully refreshed release metadata persisted across restarts, so score
+    # verification keeps working when GitHub is unreachable during startup.
+    ruleset_release_state_path: Annotated[str, Field(default="./storage/ruleset-releases.json"), "ruleset"]
 
     # storage
     storage_service: Annotated[StorageServiceType, Field(default=StorageServiceType.LOCAL), "storage"]

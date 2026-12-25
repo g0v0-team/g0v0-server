@@ -11,9 +11,11 @@ from . import (
     beatmapset_update,
     database_cleanup,
     recalculate_failed_score,
+    score_processing,
     screenshot_cleanup,
     trusted_proxies,
     update_client_version,
+    update_ruleset_releases,
 )
 from .cache import start_cache_tasks, stop_cache_tasks
 from .calculate_all_user_rank import calculate_user_rank
@@ -38,4 +40,5 @@ __all__ = [
     "refresh_trusted_proxy_job",
     "start_cache_tasks",
     "stop_cache_tasks",
+    "update_ruleset_releases",
 ]

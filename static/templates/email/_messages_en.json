@@ -1,0 +1,54 @@
+{
+  "html_lang": "en",
+  "footer": {
+    "copyright": "© {year} {server_name}. All rights reserved.",
+    "note": "This email was sent automatically, please do not reply."
+  },
+  "emails": {
+    "verification": {
+      "subject": "Email Verification - {server_name}",
+      "title": "Email Verification",
+      "heading": "Email Verification",
+      "subtitle": "Verify Your Account",
+      "preheader": "Your {server_name} verification code is {code}",
+      "greeting": "Hello, {username}!",
+      "message": "Welcome to {server_name}. To complete your account verification, please use the following verification code:",
+      "code_label": "Verification Code: ",
+      "expiry_before": "This code will expire in ",
+      "expiry_minutes": "{minutes} minutes",
+      "expiry_after": "",
+      "notice": {
+        "variant": "warning",
+        "title": "Security Notice",
+        "items": [
+          "Do not share this verification code with anyone",
+          "If you did not request this code, please ignore this email",
+          "This code can only be used once"
+        ]
+      }
+    },
+    "password_reset": {
+      "subject": "Password Reset - {server_name}",
+      "title": "Password Reset",
+      "heading": "Password Reset",
+      "subtitle": "Reset Your Password",
+      "preheader": "Your {server_name} password reset code is {code}",
+      "greeting": "Hello, {username}!",
+      "message": "We received a request to reset your password. If this was you, please use the following verification code to reset your password:",
+      "code_label": "Verification Code: ",
+      "expiry_before": "This code will expire in ",
+      "expiry_minutes": "{minutes} minutes",
+      "expiry_after": "",
+      "notice": {
+        "variant": "danger",
+        "title": "Security Notice",
+        "items": [
+          "Do not share this verification code with anyone",
+          "If you did not request a password reset, please ignore this email immediately",
+          "This code can only be used once",
+          "A strong password is recommended to protect your account"
+        ]
+      }
+    }
+  }
+}

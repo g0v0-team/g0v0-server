@@ -5,6 +5,7 @@ real-time chat messaging, channel management, and user presence.
 """
 
 import asyncio
+from datetime import UTC
 from typing import Annotated, overload
 
 from app.const import BANCHOBOT_ID
@@ -35,7 +36,7 @@ from app.service.verification_service import LoginSessionService, SessionStatus
 from fastapi import APIRouter, Depends, Header, Query, WebSocket, WebSocketDisconnect
 from fastapi.security import SecurityScopes
 from fastapi.websockets import WebSocketState
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = log("NotificationServer")
@@ -141,22 +142,25 @@ class ChatServer:
             channel_id: The channel ID to broadcast to.
             event: Chat event to broadcast.
         """
-        users_in_channel = self.channels.get(channel_id, [])
-        logger.info(f"Broadcasting to channel {channel_id}, users: {users_in_channel}")
+        from app.database.room import Room
+        from app.database.room_participated_user import RoomParticipatedUser
 
-        # If no users in channel, check if it's a multiplayer channel
-        if not users_in_channel:
-            try:
-                async with with_db() as session:
-                    channel = await session.get(ChatChannel, channel_id)
-                    if channel and channel.type == ChannelType.MULTIPLAYER:
-                        logger.warning(
-                            f"No users in multiplayer channel {channel_id}, message will not be delivered to anyone"
-                        )
-                        # For multiplayer rooms, this may be normal (all users left the room)
-                        # But we still log this for debugging
-            except Exception as e:
-                logger.error(f"Failed to check channel type for {channel_id}: {e}")
+        async with with_db() as session:
+            channel = await session.get(ChatChannel, channel_id)
+            if channel is None:
+                return
+            if channel.type == ChannelType.MULTIPLAYER:
+                users_in_channel = (
+                    await session.exec(
+                        select(RoomParticipatedUser.user_id)
+                        .join(Room, col(Room.id) == RoomParticipatedUser.room_id)
+                        .where(Room.channel_id == channel_id, col(RoomParticipatedUser.left_at).is_(None))
+                    )
+                ).all()
+            elif channel.type == ChannelType.PM:
+                users_in_channel = [uid for uid in self.connect_client if self.pm_target_id(channel, uid) is not None]
+            else:
+                users_in_channel = list(self.channels.get(channel_id, []))
 
         for user_id in users_in_channel:
             await self.send_event(user_id, event)
@@ -319,6 +323,21 @@ class ChatServer:
             ),
         )
 
+    async def reconcile_room_channel(self, channel_id: int, user_id: int) -> None:
+        async with with_db() as session:
+            channel = await session.get(ChatChannel, channel_id)
+            if channel is None or channel.type != ChannelType.MULTIPLAYER:
+                return
+            user = await session.get(User, user_id)
+            if user is None:
+                return
+            subscribed = await self.is_user_in_channel(channel_id, user_id)
+            active = await self.can_access_channel(session, channel, user_id)
+            if active and not subscribed:
+                await self.join_channel(user, channel)
+            elif subscribed and not active:
+                await self.leave_channel(user, channel)
+
     async def join_room_channel(self, channel_id: int, user_id: int):
         """Join a room channel (called from external multiplayer system).
 
@@ -363,6 +382,41 @@ class ChatServer:
             logger.info(f"User {user_id} leaving channel {channel_id} (type: {db_channel.type.value})")
             await self.leave_channel(user, db_channel)
 
+    @staticmethod
+    def pm_target_id(channel: ChatChannel, user_id: int) -> int | None:
+        prefix, separator, participants = channel.channel_name.partition("_")
+        parts = participants.split("_")
+        if prefix != "pm" or not separator or len(parts) != 2:
+            return None
+        try:
+            first, second = map(int, parts)
+        except ValueError:
+            return None
+        if user_id == first:
+            return second
+        if user_id == second:
+            return first
+        return None
+
+    async def can_access_channel(self, session: AsyncSession, channel: ChatChannel, user_id: int) -> bool:
+        if channel.type == ChannelType.PM:
+            return self.pm_target_id(channel, user_id) is not None
+        if channel.type == ChannelType.MULTIPLAYER:
+            from app.database.room import Room
+            from app.database.room_participated_user import RoomParticipatedUser
+
+            participant = await session.exec(
+                select(RoomParticipatedUser.user_id)
+                .join(Room, col(Room.id) == RoomParticipatedUser.room_id)
+                .where(
+                    Room.channel_id == channel.channel_id,
+                    RoomParticipatedUser.user_id == user_id,
+                    col(RoomParticipatedUser.left_at).is_(None),
+                )
+            )
+            return participant.first() is not None
+        return await self.is_user_in_channel(channel.channel_id, user_id)
+
     async def is_user_in_channel(self, channel_id: int, user_id: int) -> bool:
         """Check if a user is in a channel.
 
@@ -386,6 +440,12 @@ class ChatServer:
             users = (await session.exec(select(UserNotification).where(UserNotification.notification_id == id))).all()
             for user_notification in users:
                 data = user_notification.notification.model_dump()
+                # created_at 存的是无时区 UTC，直接下发会被浏览器按本地时间解析；
+                # 与 REST 响应保持一致，补上 UTC 偏移。
+                created_at = user_notification.notification.created_at
+                data["created_at"] = (
+                    created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=UTC)
+                ).isoformat()
                 data["is_read"] = user_notification.is_read
                 data["details"] = user_notification.notification.details
                 await server.send_event(
@@ -487,5 +547,23 @@ async def chat_websocket(
         db_channel = (await session.exec(select(ChatChannel).where(ChatChannel.channel_id == 1))).first()
         if db_channel is not None:
             await server.join_channel(user, db_channel)
+
+        from app.database.room import Room
+        from app.database.room_participated_user import RoomParticipatedUser
+
+        room_channels = (
+            await session.exec(
+                select(ChatChannel)
+                .join(Room, col(Room.channel_id) == ChatChannel.channel_id)
+                .join(RoomParticipatedUser, col(RoomParticipatedUser.room_id) == Room.id)
+                .where(
+                    ChatChannel.type == ChannelType.MULTIPLAYER,
+                    RoomParticipatedUser.user_id == user_id,
+                    col(RoomParticipatedUser.left_at).is_(None),
+                )
+            )
+        ).all()
+        for room_channel in room_channels:
+            await server.join_channel(user, room_channel)
 
         await _listen_stop(websocket, user_id, factory)

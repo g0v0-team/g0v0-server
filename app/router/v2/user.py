@@ -121,8 +121,9 @@ async def get_users(
         cached_users = []
         uncached_user_ids = []
 
+        cached_users_by_id = await cache_service.get_users_from_cache(user_ids[:50])
         for user_id in user_ids[:50]:  # Limit to 50
-            cached_user = await cache_service.get_user_from_cache(user_id)
+            cached_user = cached_users_by_id.get(user_id)
             if cached_user:
                 cached_users.append(cached_user)
             else:
@@ -145,7 +146,7 @@ async def get_users(
                     )
                     cached_users.append(user_resp)
                     # Async cache, don't block response
-                    background_task.add_task(cache_service.cache_user, user_resp)
+                    background_task.add_task(cache_service.cache_user, user_resp, compact=True)
 
         response = {"users": cached_users}
         return response
@@ -163,7 +164,7 @@ async def get_users(
             )
             users.append(user_resp)
             # Async cache
-            background_task.add_task(cache_service.cache_user, user_resp)
+            background_task.add_task(cache_service.cache_user, user_resp, compact=True)
 
         response = {"users": users}
         return response
