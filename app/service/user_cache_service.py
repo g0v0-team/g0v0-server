@@ -12,7 +12,7 @@ from app.database import User
 from app.database.score import LegacyScoreResp
 from app.database.user import UserDict, UserModel
 from app.dependencies.database import with_db
-from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, utcnow
+from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, scan_keys, utcnow
 from app.log import logger
 from app.models.score import GameMode
 
@@ -41,9 +41,6 @@ class UserCacheService:
         if ruleset:
             return f"v1_user:{user_id}:ruleset:{ruleset}"
         return f"v1_user:{user_id}"
-
-    async def _scan_keys(self, pattern: str) -> list:
-        return [key async for key in self.redis.scan_iter(match=pattern, count=500)]
 
     async def get_v1_user_from_cache(self, user_id: int, ruleset: GameMode | None = None) -> dict | None:
         """Get V1 user info from cache."""
@@ -81,7 +78,7 @@ class UserCacheService:
         try:
             # Delete V1 user info cache
             pattern = f"v1_user:{user_id}*"
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} V1 cache entries for user {user_id}")
@@ -317,7 +314,7 @@ class UserCacheService:
         try:
             # Delete user info cache
             pattern = f"user:{user_id}*"
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} all cache entries for user {user_id}")
@@ -330,7 +327,7 @@ class UserCacheService:
             # Delete user scores related cache
             mode_pattern = f":{mode}" if mode else "*"
             pattern = f"user:{user_id}:scores:*{mode_pattern}*"
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} score cache entries for user {user_id}")
@@ -342,7 +339,7 @@ class UserCacheService:
         try:
             # Delete user beatmapsets related cache
             pattern = f"user:{user_id}:beatmapsets:*"
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} beatmapset cache entries for user {user_id}")
@@ -430,8 +427,8 @@ class UserCacheService:
     async def get_cache_stats(self) -> dict:
         """Get cache statistics."""
         try:
-            user_keys = await self._scan_keys("user:*")
-            v1_user_keys = await self._scan_keys("v1_user:*")
+            user_keys = await scan_keys(self.redis, "user:*")
+            v1_user_keys = await scan_keys(self.redis, "v1_user:*")
             decoded_user_keys = [key.decode("utf-8") if isinstance(key, bytes) else key for key in user_keys]
             decoded_v1_user_keys = [key.decode("utf-8") if isinstance(key, bytes) else key for key in v1_user_keys]
             all_keys = decoded_user_keys + decoded_v1_user_keys

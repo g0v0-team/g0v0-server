@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from app.config import settings
 from app.database import BeatmapsetDict
-from app.helpers import safe_json_dumps
+from app.helpers import safe_json_dumps, scan_keys
 from app.log import logger
 
 from redis.asyncio import Redis
@@ -53,9 +53,6 @@ class BeatmapsetCacheService:
     def _get_search_cache_key(self, query_hash: str, cursor_hash: str) -> str:
         """Generate search result cache key."""
         return f"beatmapset_search:{query_hash}:{cursor_hash}"
-
-    async def _scan_keys(self, pattern: str) -> list:
-        return [key async for key in self.redis.scan_iter(match=pattern, count=500)]
 
     async def get_beatmapset_from_cache(self, beatmapset_id: int) -> BeatmapsetDict | None:
         """Get beatmapset info from cache.
@@ -221,9 +218,9 @@ class BeatmapsetCacheService:
             Dictionary containing cache statistics.
         """
         try:
-            beatmapset_keys = await self._scan_keys("beatmapset:*")
-            lookup_keys = await self._scan_keys("beatmap_lookup:*")
-            search_keys = await self._scan_keys("beatmapset_search:*")
+            beatmapset_keys = await scan_keys(self.redis, "beatmapset:*")
+            lookup_keys = await scan_keys(self.redis, "beatmap_lookup:*")
+            search_keys = await scan_keys(self.redis, "beatmapset_search:*")
 
             return {
                 "cached_beatmapsets": len(beatmapset_keys),

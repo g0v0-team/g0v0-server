@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from app.config import settings
 from app.const import NEW_SCORE_FORMAT_VER
 from app.database.statistics import UserStatistics, UserStatisticsModel
-from app.helpers import replace_asset_urls, safe_json_dumps, utcnow
+from app.helpers import replace_asset_urls, safe_json_dumps, scan_keys, utcnow
 from app.log import logger
 from app.models.score import GameMode
 
@@ -71,9 +71,6 @@ class RankingCacheService:
     def _get_team_stats_cache_key(self, ruleset: GameMode) -> str:
         """Generate team ranking statistics cache key."""
         return f"team_ranking:stats:{ruleset}"
-
-    async def _scan_keys(self, pattern: str) -> list:
-        return [key async for key in self.redis.scan_iter(match=pattern, count=500)]
 
     async def get_cached_ranking(
         self,
@@ -633,7 +630,7 @@ class RankingCacheService:
                 # Delete specific user ranking cache
                 country_part = f":{country.upper()}" if country else ""
                 pattern = f"ranking:{ruleset}:{type}{country_part}:page:*"
-                keys = await self._scan_keys(pattern)
+                keys = await scan_keys(self.redis, pattern)
                 if keys:
                     await self.redis.unlink(*keys)
                     deleted_keys += len(keys)
@@ -646,7 +643,7 @@ class RankingCacheService:
                 ]
                 for pattern in patterns:
                     if pattern:
-                        keys = await self._scan_keys(pattern)
+                        keys = await scan_keys(self.redis, pattern)
                         if keys:
                             await self.redis.unlink(*keys)
                             deleted_keys += len(keys)
@@ -657,7 +654,7 @@ class RankingCacheService:
                     patterns.append("country_ranking:*")
 
                 for pattern in patterns:
-                    keys = await self._scan_keys(pattern)
+                    keys = await scan_keys(self.redis, pattern)
                     if keys:
                         await self.redis.unlink(*keys)
                         deleted_keys += len(keys)
@@ -672,7 +669,7 @@ class RankingCacheService:
         try:
             pattern = f"country_ranking:{ruleset}:*" if ruleset else "country_ranking:*"
 
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} country ranking cache keys")
@@ -684,7 +681,7 @@ class RankingCacheService:
         try:
             pattern = f"team_ranking:{ruleset}:*" if ruleset else "team_ranking:*"
 
-            keys = await self._scan_keys(pattern)
+            keys = await scan_keys(self.redis, pattern)
             if keys:
                 await self.redis.unlink(*keys)
                 logger.info(f"Invalidated {len(keys)} team ranking cache keys")
@@ -695,9 +692,9 @@ class RankingCacheService:
         """Get cache statistics."""
         try:
             # Get user ranking cache keys
-            ranking_keys = await self._scan_keys("ranking:*")
+            ranking_keys = await scan_keys(self.redis, "ranking:*")
             # Get country ranking cache keys
-            country_keys = await self._scan_keys("country_ranking:*")
+            country_keys = await scan_keys(self.redis, "country_ranking:*")
 
             total_keys = ranking_keys + country_keys
             total_size = 0
