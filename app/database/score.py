@@ -4,7 +4,7 @@ This module provides models for player scores including solo and multiplayer
 scores, with support for PP calculations, leaderboards, and transformations.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 import json
 import math
@@ -179,7 +179,10 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
     async def best_id(
         session: AsyncSession,
         score: "Score",
+        best_ids: Mapping[int, int | None] | None = None,
     ) -> int | None:
+        if best_ids is not None:
+            return best_ids.get(score.id)
         return await get_best_id(session, score.id)
 
     @included
@@ -632,6 +635,34 @@ async def get_best_id(session: AsyncSession, score_id: int) -> int | None:
     stmt = select(subq.c.rn).where(subq.c.score_id == score_id)
     result = await session.exec(stmt)
     return result.one_or_none()
+
+
+async def get_best_ids(session: AsyncSession, scores: Sequence["Score"]) -> dict[int, int | None]:
+    """Compute ``best_id`` for many scores in a single window query.
+
+    The window only needs the rows of the users whose scores are requested;
+    partitioning per ``(user_id, gamemode)`` keeps the row numbers identical to
+    calling :func:`get_best_id` for every score.
+    """
+    score_ids = [int(score.id) for score in scores if score.id is not None]
+    user_ids = {int(score.user_id) for score in scores if score.user_id is not None}
+    if not score_ids or not user_ids:
+        return {}
+
+    rownum = (
+        func.row_number()
+        .over(partition_by=(col(BestScore.user_id), col(BestScore.gamemode)), order_by=col(BestScore.pp).desc())
+        .label("rn")
+    )
+    subq = (
+        select(col(BestScore.score_id).label("score_id"), rownum).where(col(BestScore.user_id).in_(user_ids)).subquery()
+    )
+    rows = (await session.exec(select(subq.c.score_id, subq.c.rn).where(subq.c.score_id.in_(score_ids)))).all()
+
+    result: dict[int, int | None] = dict.fromkeys(score_ids)
+    for score_id, rn in rows:
+        result[int(score_id)] = int(rn) if rn is not None else None
+    return result
 
 
 async def _score_where(

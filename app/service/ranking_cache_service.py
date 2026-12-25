@@ -6,17 +6,21 @@ Caches user ranking data to reduce database load.
 import asyncio
 from collections.abc import Awaitable, Callable
 import json
-import sys
 from typing import TYPE_CHECKING, Literal
 
 from app.config import settings
-from app.const import NEW_SCORE_FORMAT_VER
 from app.database.user import User
 from app.dependencies.database import with_db
 from app.helpers import replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
-from app.service.ranking_service import RankMap, compute_rank_map, fetch_country_ranking, fetch_ranking_page
+from app.service.ranking_service import (
+    RankMap,
+    compute_rank_map,
+    fetch_country_ranking,
+    fetch_ranking_page,
+    fetch_top_scores_page,
+)
 
 from redis.asyncio import Redis
 from sqlmodel import col, func, select
@@ -440,13 +444,6 @@ class RankingCacheService:
         self, session: AsyncSession, ruleset: GameMode, max_pages: int | None = None
     ) -> None:
         """Refresh top scores cache."""
-        from app.database import BestScore, Score, ScoreModel
-
-        wheres = [
-            Score.gamemode == ruleset,
-            col(Score.id).in_(select(BestScore.score_id).where(BestScore.gamemode == ruleset)),
-        ]
-
         if max_pages is None:
             max_pages = settings.top_score_cache_max_pages
 
@@ -455,34 +452,13 @@ class RankingCacheService:
 
             # Get top scores
             for page in range(1, max_pages + 1):
-                if page == 1:
-                    cursor = sys.maxsize
-                else:
-                    cursor = (
-                        await session.exec(
-                            select(Score.pp)
-                            .where(*wheres)
-                            .order_by(col(Score.pp).desc())
-                            .offset((page - 1) * 50 - 1)
-                            .limit(1)
-                        )
-                    ).first()
-                    if cursor is None:
-                        break
-                scores = (
-                    await session.exec(
-                        select(Score).where(*wheres, col(Score.pp) <= cursor).order_by(col(Score.pp).desc()).limit(50)
-                    )
-                ).all()
-                data = [
-                    await score.to_resp(
-                        session, api_version=NEW_SCORE_FORMAT_VER + 1, includes=ScoreModel.DEFAULT_SCORE_INCLUDES
-                    )
-                    for score in scores
-                ]
+                data = await fetch_top_scores_page(session, ruleset, page)
+                if not data:
+                    break
                 await self.cache_top_scores(data, ruleset, page)
 
-                await asyncio.sleep(0.1)
+                if page < max_pages:
+                    await asyncio.sleep(0.1)
 
             logger.info(f"Completed top scores cache refresh for {ruleset}")
 

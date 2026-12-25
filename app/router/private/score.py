@@ -3,12 +3,10 @@
 Provides API for users to delete their own scores (if enabled).
 """
 
-import sys
 from typing import Annotated
 
 from app.config import settings
-from app.const import NEW_SCORE_FORMAT_VER
-from app.database import BestScore, ScoreModel
+from app.database import ScoreModel
 from app.database.score import Score
 from app.dependencies.database import Database, Redis
 from app.dependencies.storage import StorageService
@@ -18,12 +16,12 @@ from app.log import log
 from app.models.error import ErrorType, RequestError
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
+from app.service.ranking_service import fetch_top_scores_page
 from app.service.user_cache_service import refresh_user_cache_background
 
 from .router import router
 
 from fastapi import BackgroundTasks, Path, Query
-from sqlmodel import col, select
 
 logger = log("Score")
 
@@ -85,29 +83,6 @@ async def get_top_scores(
     if cache is not None:
         return cache
 
-    wheres = [
-        Score.gamemode == ruleset,
-        col(Score.id).in_(select(BestScore.score_id).where(BestScore.gamemode == ruleset)),
-    ]
-
-    if page == 1:
-        cursor = sys.maxsize
-    else:
-        cursor = (
-            await session.exec(
-                select(Score.pp).where(*wheres).order_by(col(Score.pp).desc()).offset((page - 1) * 50 - 1).limit(1)
-            )
-        ).first()
-        if cursor is None:
-            return []
-    scores = (
-        await session.exec(
-            select(Score).where(*wheres, col(Score.pp) <= cursor).order_by(col(Score.pp).desc()).limit(50)
-        )
-    ).all()
-    data = [
-        await score.to_resp(session, api_version=NEW_SCORE_FORMAT_VER + 1, includes=ScoreModel.DEFAULT_SCORE_INCLUDES)
-        for score in scores
-    ]
+    data = await fetch_top_scores_page(session, ruleset, page)
     background_task.add_task(cache_service.cache_top_scores, data, ruleset, page)
     return data
