@@ -40,7 +40,7 @@ async def calculate_user_rank(is_today: bool = False) -> None:
                 .where(ranking_filter(gamemode))
                 .order_by(
                     col(UserStatistics.pp).desc(),
-                    col(UserStatistics.total_score).desc(),
+                    col(UserStatistics.user_id).asc(),
                 )
             )
             rank = 1

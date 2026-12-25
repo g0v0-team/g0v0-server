@@ -133,10 +133,11 @@ class UserStatisticsModel(DatabaseModel[UserStatisticsDict]):
         if rank_changes is not None:
             return rank_changes.get(statistics.user_id, 0)
         global_rank = await get_rank(session, statistics)
+        since = (utcnow() - timedelta(days=30)).date()
         rank_best = (
             await session.exec(
                 select(func.max(RankHistory.rank)).where(
-                    RankHistory.date > utcnow() - timedelta(days=30),
+                    RankHistory.date > since,
                     RankHistory.user_id == statistics.user_id,
                     RankHistory.mode == statistics.mode,
                 )
@@ -208,6 +209,11 @@ def ranking_filter(mode: GameMode, country: str | None = None):
     return eligible
 
 
+def history_rank_wheres(ruleset: GameMode) -> list[object]:
+    """Compatibility wrapper for the shared ranking filter."""
+    return [ranking_filter(ruleset)]
+
+
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:
     """Get the global or country rank for a user's statistics.
 
@@ -219,9 +225,10 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
     Returns:
         The rank, or None if unranked.
     """
+    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
     query = select(
         UserStatistics.user_id,
-        func.row_number().over(order_by=col(UserStatistics.pp).desc()).label("rank"),
+        func.row_number().over(order_by=pp_order).label("rank"),
     ).where(ranking_filter(statistics.mode, country))
 
     subq = query.subquery()
