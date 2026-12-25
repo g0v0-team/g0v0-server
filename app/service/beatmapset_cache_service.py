@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from app.config import settings
 from app.database import BeatmapsetDict
-from app.helpers import safe_json_dumps
+from app.helpers import safe_json_dumps, scan_keys
 from app.log import logger
 
 from redis.asyncio import Redis
@@ -218,9 +218,9 @@ class BeatmapsetCacheService:
             Dictionary containing cache statistics.
         """
         try:
-            beatmapset_keys = await self.redis.keys("beatmapset:*")
-            lookup_keys = await self.redis.keys("beatmap_lookup:*")
-            search_keys = await self.redis.keys("beatmapset_search:*")
+            beatmapset_keys = await scan_keys(self.redis, "beatmapset:*")
+            lookup_keys = await scan_keys(self.redis, "beatmap_lookup:*")
+            search_keys = await scan_keys(self.redis, "beatmapset_search:*")
 
             return {
                 "cached_beatmapsets": len(beatmapset_keys),

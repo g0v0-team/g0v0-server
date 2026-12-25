@@ -14,7 +14,7 @@ from app.database import ChatMessageDict
 from app.database.chat import ChatMessage, ChatMessageModel, MessageType
 from app.database.user import User, UserModel
 from app.dependencies.database import get_redis_message, with_db
-from app.helpers import bg_tasks, safe_json_dumps
+from app.helpers import bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
 
@@ -381,7 +381,7 @@ class RedisMessageSystem:
         try:
             # Scan all channel:*:messages keys and check types
             keys_pattern = "channel:*:messages"
-            keys = await self.redis.keys(keys_pattern)
+            keys = await scan_keys(self.redis, keys_pattern)
 
             fixed_count = 0
             for key in keys:

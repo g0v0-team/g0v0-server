@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from app.config import settings
-from app.helpers import utcnow
+from app.helpers import scan_keys, utcnow
 from app.log import logger
 
 from redis.asyncio import Redis
@@ -121,7 +121,7 @@ class BeatmapCacheService:
             Dictionary containing cache statistics.
         """
         try:
-            keys = await self.redis.keys("beatmap:*:raw")
+            keys = await scan_keys(self.redis, "beatmap:*:raw")
             total_size = 0
 
             for key in keys[:100]:  # Limit check count to avoid performance issues
@@ -151,7 +151,7 @@ class BeatmapCacheService:
         try:
             logger.info(f"Cleaning up beatmap cache older than {max_age_hours} hours")
             # Redis auto-cleans expired keys, this is mainly for logging
-            keys = await self.redis.keys("beatmap:*:raw")
+            keys = await scan_keys(self.redis, "beatmap:*:raw")
             logger.info(f"Current cache contains {len(keys)} beatmaps")
         except Exception as e:
             logger.error(f"Error during cache cleanup: {e}")
