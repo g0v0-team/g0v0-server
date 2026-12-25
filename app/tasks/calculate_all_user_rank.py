@@ -63,7 +63,7 @@ async def calculate_user_rank(is_today: bool = False) -> None:
                         user_id=user.user_id,
                         mode=gamemode,
                         rank=rank,
-                        date=today,
+                        date=target_date,
                     )
                     session.add(rank_history)
                 else:

@@ -4,23 +4,33 @@ Caches user ranking data to reduce database load.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 import sys
 from typing import TYPE_CHECKING, Literal
 
 from app.config import settings
 from app.const import NEW_SCORE_FORMAT_VER
-from app.database.statistics import UserStatistics, UserStatisticsModel
-from app.helpers import replace_asset_urls, safe_json_dumps, scan_keys, utcnow
+from app.database.user import User
+from app.dependencies.database import with_db
+from app.helpers import replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
+from app.service.ranking_service import RankMap, compute_rank_map, fetch_country_ranking, fetch_ranking_page
 
 from redis.asyncio import Redis
-from sqlmodel import col, select
+from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
     pass
+
+# Number of ranking refresh jobs allowed to hit the database at the same time.
+# Each job owns its database session; keep this low enough to protect MySQL.
+REFRESH_CONCURRENCY = 4
+
+# Prefix of the generation token for team ranking caches; bumping it invalidates entries.
+TEAM_RANKING_VERSION_PREFIX = "team_ranking:version"
 
 
 class RankingCacheService:
@@ -32,7 +42,6 @@ class RankingCacheService:
 
     def __init__(self, redis: Redis):
         self.redis = redis
-        self._refreshing = False
         self._background_tasks: set = set()
 
     def _get_cache_key(
@@ -64,13 +73,20 @@ class RankingCacheService:
         """Generate country ranking statistics cache key."""
         return f"country_ranking:stats:{ruleset}"
 
-    def _get_team_cache_key(self, ruleset: GameMode, page: int = 1) -> str:
-        """Generate team ranking cache key."""
-        return f"team_ranking:{ruleset}:page:{page}"
+    async def _get_team_version(self, ruleset: GameMode) -> str:
+        """Return the current team ranking cache generation for a ruleset."""
+        version = await self.redis.get(f"{TEAM_RANKING_VERSION_PREFIX}:{ruleset}")
+        if isinstance(version, bytes):
+            version = version.decode("utf-8")
+        return version or "0"
 
-    def _get_team_stats_cache_key(self, ruleset: GameMode) -> str:
-        """Generate team ranking statistics cache key."""
-        return f"team_ranking:stats:{ruleset}"
+    def _get_team_cache_key(self, ruleset: GameMode, page: int = 1, version: str = "0") -> str:
+        """Generate team ranking cache key for a cache generation."""
+        return f"team_ranking:v{version}:{ruleset}:page:{page}"
+
+    def _get_team_stats_cache_key(self, ruleset: GameMode, version: str = "0") -> str:
+        """Generate team ranking statistics cache key for a cache generation."""
+        return f"team_ranking:v{version}:stats:{ruleset}"
 
     async def get_cached_ranking(
         self,
@@ -189,7 +205,7 @@ class RankingCacheService:
     ) -> list[dict] | None:
         """Get cached team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page)
+            cache_key = self._get_team_cache_key(ruleset, page, await self._get_team_version(ruleset))
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -208,7 +224,7 @@ class RankingCacheService:
     ) -> None:
         """Cache team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page)
+            cache_key = self._get_team_cache_key(ruleset, page, await self._get_team_version(ruleset))
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
@@ -219,7 +235,7 @@ class RankingCacheService:
     async def get_cached_team_stats(self, ruleset: GameMode) -> dict | None:
         """Get cached team ranking statistics."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset)
+            cache_key = self._get_team_stats_cache_key(ruleset, await self._get_team_version(ruleset))
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -237,7 +253,7 @@ class RankingCacheService:
     ) -> None:
         """Cache team ranking statistics."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset)
+            cache_key = self._get_team_stats_cache_key(ruleset, await self._get_team_version(ruleset))
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60 * 6
             await self.redis.set(cache_key, safe_json_dumps(stats), ex=ttl)
@@ -304,81 +320,55 @@ class RankingCacheService:
         type: Literal["performance", "score"],
         country: str | None = None,
         max_pages: int | None = None,  # Allow None to use config default
+        rank_map: RankMap | None = None,
     ) -> None:
-        """Refresh ranking cache."""
-        if self._refreshing:
-            logger.debug(f"Ranking cache refresh already in progress for {ruleset}:{type}")
-            return
+        """Refresh ranking cache for one ruleset/type/country combination.
 
-        # Use config file settings
+        Args:
+            session: Database session owned by this refresh job.
+            ruleset: Game mode to refresh.
+            type: Ranking type (performance or score).
+            country: Optional country code for a country-filtered ranking.
+            max_pages: Number of pages to cache; defaults to config.
+            rank_map: Ranks computed once per ruleset by ``refresh_all_rankings``.
+                Computed from ``session`` when omitted.
+        """
         if max_pages is None:
             max_pages = settings.ranking_cache_max_pages
 
-        self._refreshing = True
         try:
-            logger.info(f"Starting ranking cache refresh for {ruleset}:{type}")
+            if rank_map is None:
+                rank_map = await compute_rank_map(session, ruleset)
 
-            # Build query conditions
-            wheres = [
-                col(UserStatistics.mode) == ruleset,
-                col(UserStatistics.pp) > 0,
-                col(UserStatistics.is_ranked).is_(True),
-            ]
-            include = UserStatistics.RANKING_INCLUDES.copy()
+            logger.debug(f"Starting ranking cache refresh for {ruleset}:{type}")
 
-            if type == "performance":
-                order_by = col(UserStatistics.pp).desc()
-                include.append("rank_change_since_30_days")
-            else:
-                order_by = col(UserStatistics.ranked_score).desc()
-
-            if country:
-                wheres.append(col(UserStatistics.user).has(country_code=country.upper()))
-                include.append("country_rank")
-
-            # Get total user count for statistics
-            total_users_query = select(UserStatistics).where(*wheres)
-            total_users = len((await session.exec(total_users_query)).all())
-
-            # Calculate statistics
-            stats = {
-                "total": total_users,
-                "total_users": total_users,
-                "last_updated": utcnow().isoformat(),
-                "type": type,
-                "ruleset": ruleset,
-                "country": country,
-            }
-
-            # Cache statistics
-            await self.cache_stats(ruleset, type, stats, country)
-
-            # Paginated data caching
+            total: int | None = None
             for page in range(1, max_pages + 1):
                 try:
-                    statistics_list = await session.exec(
-                        select(UserStatistics).where(*wheres).order_by(order_by).limit(50).offset(50 * (page - 1))
+                    ranking_data, total = await fetch_ranking_page(
+                        session, ruleset, type, country=country, page=page, total=total, rank_map=rank_map
                     )
 
-                    statistics_data = statistics_list.all()
-                    if not statistics_data:
+                    if page == 1:
+                        stats = {
+                            "total": total,
+                            "total_users": total,
+                            "last_updated": utcnow().isoformat(),
+                            "type": type,
+                            "ruleset": ruleset,
+                            "country": country,
+                        }
+                        await self.cache_stats(ruleset, type, stats, country)
+
+                    if not ranking_data:
                         break  # No more data
 
-                    # Convert to response format and ensure proper serialization
-                    ranking_data = []
-                    for statistics in statistics_data:
-                        user_stats_resp = await UserStatisticsModel.transform(statistics, includes=include)
-
-                        user_dict = user_stats_resp
-
-                        # Apply resource proxy processing
-                        if settings.enable_asset_proxy:
-                            try:
-                                user_dict = await replace_asset_urls(user_dict)
-                            except Exception as e:
-                                logger.warning(f"Asset proxy processing failed for ranking cache: {e}")
-
-                        ranking_data.append(user_dict)
+                    # Apply resource proxy processing
+                    if settings.enable_asset_proxy:
+                        try:
+                            ranking_data = [await replace_asset_urls(row) for row in ranking_data]
+                        except Exception as e:
+                            logger.warning(f"Asset proxy processing failed for ranking cache: {e}")
 
                     # Cache this page's data
                     await self.cache_ranking(ruleset, type, ranking_data, country, page)
@@ -394,8 +384,6 @@ class RankingCacheService:
 
         except Exception as e:
             logger.error(f"Ranking cache refresh failed for {ruleset}:{type}: {e}")
-        finally:
-            self._refreshing = False
 
     async def refresh_country_ranking_cache(
         self,
@@ -403,63 +391,18 @@ class RankingCacheService:
         ruleset: GameMode,
         max_pages: int | None = None,
     ) -> None:
-        """Refresh country ranking cache."""
-        if self._refreshing:
-            logger.debug(f"Country ranking cache refresh already in progress for {ruleset}")
-            return
+        """Refresh country ranking cache.
 
+        Aggregates all countries in a single GROUP BY query instead of one
+        query per distinct country code.
+        """
         if max_pages is None:
             max_pages = settings.ranking_cache_max_pages
 
-        self._refreshing = True
         try:
-            logger.info(f"Starting country ranking cache refresh for {ruleset}")
+            logger.debug(f"Starting country ranking cache refresh for {ruleset}")
 
-            # Get all countries
-            from app.database import User
-
-            countries = (await session.exec(select(User.country_code).distinct())).all()
-
-            # Calculate statistics for each country
-            country_stats_list = []
-            for country in countries:
-                if not country:  # Skip empty country codes
-                    continue
-
-                statistics = (
-                    await session.exec(
-                        select(UserStatistics).where(
-                            UserStatistics.mode == ruleset,
-                            UserStatistics.pp > 0,
-                            col(UserStatistics.user).has(country_code=country),
-                            col(UserStatistics.user).has(is_active=True),
-                        )
-                    )
-                ).all()
-
-                if not statistics:  # Skip countries with no data
-                    continue
-
-                pp = 0
-                country_stats = {
-                    "code": country,
-                    "active_users": 0,
-                    "play_count": 0,
-                    "ranked_score": 0,
-                    "performance": 0,
-                }
-
-                for stat in statistics:
-                    country_stats["active_users"] += 1
-                    country_stats["play_count"] += stat.play_count
-                    country_stats["ranked_score"] += stat.ranked_score
-                    pp += stat.pp
-
-                country_stats["performance"] = round(pp)
-                country_stats_list.append(country_stats)
-
-            # Sort by performance
-            country_stats_list.sort(key=lambda x: x["performance"], reverse=True)
+            country_stats_list = await fetch_country_ranking(session, ruleset)
 
             # Calculate statistics
             stats = {
@@ -492,8 +435,6 @@ class RankingCacheService:
 
         except Exception as e:
             logger.error(f"Country ranking cache refresh failed for {ruleset}: {e}")
-        finally:
-            self._refreshing = False
 
     async def refresh_top_scores_cache(
         self, session: AsyncSession, ruleset: GameMode, max_pages: int | None = None
@@ -506,16 +447,11 @@ class RankingCacheService:
             col(Score.id).in_(select(BestScore.score_id).where(BestScore.gamemode == ruleset)),
         ]
 
-        if self._refreshing:
-            logger.debug(f"Top scores cache refresh already in progress for {ruleset}")
-            return
-
         if max_pages is None:
             max_pages = settings.top_score_cache_max_pages
 
-        self._refreshing = True
         try:
-            logger.info(f"Starting top scores cache refresh for {ruleset}")
+            logger.debug(f"Starting top scores cache refresh for {ruleset}")
 
             # Get top scores
             for page in range(1, max_pages + 1):
@@ -552,172 +488,98 @@ class RankingCacheService:
 
         except Exception as e:
             logger.error(f"Top scores cache refresh failed for {ruleset}: {e}")
-        finally:
-            self._refreshing = False
 
-    async def refresh_all_rankings(self, session: AsyncSession) -> None:
-        """Refresh all ranking caches."""
+    async def refresh_all_rankings(self) -> None:
+        """Refresh all ranking caches.
+
+        Every refresh job opens its own database session and the jobs run with
+        limited concurrency. The previous implementation shared one session
+        between all jobs and gated them behind an instance-level flag, which
+        let only the first job of each batch through.
+        """
         game_modes = [GameMode.OSU, GameMode.TAIKO, GameMode.FRUITS, GameMode.MANIA, GameMode.OSURX]
         ranking_types: list[Literal["performance", "score"]] = ["performance", "score"]
 
-        # Get list of countries to cache (top 20 countries by active user count)
-        from app.database import User
+        # Get list of countries to cache (top N countries by active user count)
+        async with with_db() as session:
+            countries_query = (
+                await session.exec(
+                    select(User.country_code, func.count().label("user_count"))
+                    .where(col(User.is_active).is_(True))
+                    .group_by(User.country_code)
+                    .order_by(func.count().desc())
+                    .limit(settings.ranking_cache_top_countries)
+                )
+            ).all()
+        top_countries = [country for country, _ in countries_query if country]
 
-        from sqlmodel import func
+        # Ranks are identical for every ranking variant of a ruleset, so the
+        # rank windows run once per ruleset and the page jobs look them up.
+        rank_maps: dict[GameMode, RankMap] = {}
+        try:
+            async with with_db() as session:
+                for mode in game_modes:
+                    rank_maps[mode] = await compute_rank_map(session, mode)
+        except Exception as e:
+            logger.error(f"Failed to precompute ranking ranks: {e}")
 
-        countries_query = (
-            await session.exec(
-                select(User.country_code, func.count().label("user_count"))
-                .where(col(User.is_active).is_(True))
-                .group_by(User.country_code)
-                .order_by(func.count().desc())
-                .limit(settings.ranking_cache_top_countries)
-            )
-        ).all()
+        jobs: list[Callable[[], Awaitable[None]]] = []
 
-        top_countries = [country for country, _ in countries_query]
+        def add_job(func: Callable[..., Awaitable[None]], *args, **kwargs) -> None:
+            async def job() -> None:
+                async with with_db() as session:
+                    await func(session, *args, **kwargs)
 
-        refresh_tasks = []
+            jobs.append(job)
 
-        # Global rankings
         for mode in game_modes:
+            rank_map = rank_maps.get(mode)
+
+            # Global rankings
             for ranking_type in ranking_types:
-                task = self.refresh_ranking_cache(session, mode, ranking_type)
-                refresh_tasks.append(task)
+                add_job(self.refresh_ranking_cache, mode, ranking_type, rank_map=rank_map)
 
-        # Country rankings (top 20 countries only)
-        for country in top_countries:
-            for mode in game_modes:
+            # Country-filtered rankings
+            for country in top_countries:
                 for ranking_type in ranking_types:
-                    task = self.refresh_ranking_cache(session, mode, ranking_type, country)
-                    refresh_tasks.append(task)
+                    add_job(self.refresh_ranking_cache, mode, ranking_type, country, rank_map=rank_map)
 
-        # Regional rankings
-        for mode in game_modes:
-            task = self.refresh_country_ranking_cache(session, mode)
-            refresh_tasks.append(task)
+            # Aggregated country rankings and top scores
+            add_job(self.refresh_country_ranking_cache, mode)
+            add_job(self.refresh_top_scores_cache, mode)
 
-            task = self.refresh_top_scores_cache(session, mode)
-            refresh_tasks.append(task)
+        semaphore = asyncio.Semaphore(REFRESH_CONCURRENCY)
 
-        # Concurrent refresh with limited parallelism
-        semaphore = asyncio.Semaphore(15)
-
-        async def bounded_refresh(task):
+        async def bounded_job(job: Callable[[], Awaitable[None]]) -> None:
             async with semaphore:
-                await task
-
-        bounded_tasks = [bounded_refresh(task) for task in refresh_tasks]
+                try:
+                    await job()
+                except Exception as e:
+                    logger.error(f"Ranking refresh job failed: {e}")
 
         try:
-            await asyncio.gather(*bounded_tasks, return_exceptions=True)
+            await asyncio.gather(*(bounded_job(job) for job in jobs), return_exceptions=True)
             logger.info("All ranking cache refresh completed")
         except Exception as e:
             logger.error(f"Error in batch ranking cache refresh: {e}")
 
-    async def invalidate_cache(
-        self,
-        ruleset: GameMode | None = None,
-        type: Literal["performance", "score"] | None = None,
-        country: str | None = None,
-        include_country_ranking: bool = True,
-    ) -> None:
-        """Invalidate caches."""
-        try:
-            deleted_keys = 0
-
-            if ruleset and type:
-                # Delete specific user ranking cache
-                country_part = f":{country.upper()}" if country else ""
-                pattern = f"ranking:{ruleset}:{type}{country_part}:page:*"
-                keys = await scan_keys(self.redis, pattern)
-                if keys:
-                    await self.redis.unlink(*keys)
-                    deleted_keys += len(keys)
-                    logger.info(f"Invalidated {len(keys)} cache keys for {ruleset}:{type}")
-            elif ruleset:
-                # Delete all caches for specific game mode
-                patterns = [
-                    f"ranking:{ruleset}:*",
-                    f"country_ranking:{ruleset}:*" if include_country_ranking else None,
-                ]
-                for pattern in patterns:
-                    if pattern:
-                        keys = await scan_keys(self.redis, pattern)
-                        if keys:
-                            await self.redis.unlink(*keys)
-                            deleted_keys += len(keys)
-            else:
-                # Delete all ranking caches
-                patterns = ["ranking:*"]
-                if include_country_ranking:
-                    patterns.append("country_ranking:*")
-
-                for pattern in patterns:
-                    keys = await scan_keys(self.redis, pattern)
-                    if keys:
-                        await self.redis.unlink(*keys)
-                        deleted_keys += len(keys)
-
-                logger.info(f"Invalidated all {deleted_keys} ranking cache keys")
-
-        except Exception as e:
-            logger.error(f"Error invalidating cache: {e}")
-
-    async def invalidate_country_cache(self, ruleset: GameMode | None = None) -> None:
-        """Invalidate country ranking cache."""
-        try:
-            pattern = f"country_ranking:{ruleset}:*" if ruleset else "country_ranking:*"
-
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} country ranking cache keys")
-        except Exception as e:
-            logger.error(f"Error invalidating country cache: {e}")
-
     async def invalidate_team_cache(self, ruleset: GameMode | None = None) -> None:
-        """Invalidate team ranking cache."""
-        try:
-            pattern = f"team_ranking:{ruleset}:*" if ruleset else "team_ranking:*"
+        """Invalidate cached team rankings.
 
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} team ranking cache keys")
+        Team ranking keys embed a generation token, so bumping the token makes
+        every previous entry unreachable without enumerating keys; stale
+        entries expire on their own TTL. ``ruleset`` limits the invalidation to
+        one game mode; when omitted every ruleset is invalidated.
+        """
+        try:
+            rulesets = [ruleset] if ruleset else list(GameMode)
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for mode in rulesets:
+                    pipe.incr(f"{TEAM_RANKING_VERSION_PREFIX}:{mode}")
+                await pipe.execute()
+            logger.info(f"Invalidated team ranking cache for {len(rulesets)} rulesets")
         except Exception as e:
             logger.error(f"Error invalidating team cache: {e}")
-
-    async def get_cache_stats(self) -> dict:
-        """Get cache statistics."""
-        try:
-            # Get user ranking cache keys
-            ranking_keys = await scan_keys(self.redis, "ranking:*")
-            # Get country ranking cache keys
-            country_keys = await scan_keys(self.redis, "country_ranking:*")
-
-            total_keys = ranking_keys + country_keys
-            total_size = 0
-
-            for key in total_keys[:100]:  # Limit check count to avoid performance issues
-                try:
-                    size = await self.redis.memory_usage(key)
-                    if size:
-                        total_size += size
-                except Exception:
-                    logger.warning(f"Failed to get memory usage for key {key}")
-                    continue
-
-            return {
-                "cached_user_rankings": len(ranking_keys),
-                "cached_country_rankings": len(country_keys),
-                "total_cached_rankings": len(total_keys),
-                "estimated_total_size_mb": (round(total_size / 1024 / 1024, 2) if total_size > 0 else 0),
-                "refreshing": self._refreshing,
-            }
-        except Exception as e:
-            logger.error(f"Error getting cache stats: {e}")
-            return {"error": str(e)}
 
 
 # Global cache service instance
@@ -732,7 +594,7 @@ def get_ranking_cache_service(redis: Redis) -> RankingCacheService:
     return _ranking_cache_service
 
 
-async def schedule_ranking_refresh_task(session: AsyncSession, redis: Redis):
+async def schedule_ranking_refresh_task(redis: Redis) -> None:
     """Scheduled ranking refresh task."""
     # Ranking cache enabled by default unless explicitly disabled
     if not settings.enable_ranking_cache:
@@ -740,6 +602,6 @@ async def schedule_ranking_refresh_task(session: AsyncSession, redis: Redis):
 
     cache_service = get_ranking_cache_service(redis)
     try:
-        await cache_service.refresh_all_rankings(session)
+        await cache_service.refresh_all_rankings()
     except Exception as e:
         logger.error(f"Scheduled ranking refresh task failed: {e}")
