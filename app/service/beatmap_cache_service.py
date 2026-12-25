@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from app.config import settings
-from app.helpers import scan_keys, utcnow
+from app.helpers import utcnow
 from app.log import logger
 
 from redis.asyncio import Redis
@@ -113,48 +113,6 @@ class BeatmapCacheService:
         task = asyncio.create_task(self._preload_single_beatmap(beatmap_id))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
-
-    async def get_cache_stats(self) -> dict:
-        """Get cache statistics.
-
-        Returns:
-            Dictionary containing cache statistics.
-        """
-        try:
-            keys = await scan_keys(self.redis, "beatmap:*:raw")
-            total_size = 0
-
-            for key in keys[:100]:  # Limit check count to avoid performance issues
-                try:
-                    size = await self.redis.memory_usage(key)
-                    if size:
-                        total_size += size
-                except Exception:
-                    logger.debug(f"Failed to get size for key {key}")
-                    continue
-
-            return {
-                "cached_beatmaps": len(keys),
-                "estimated_total_size_mb": (round(total_size / 1024 / 1024, 2) if total_size > 0 else 0),
-                "preloading": self._preloading,
-            }
-        except Exception as e:
-            logger.error(f"Error getting cache stats: {e}")
-            return {"error": str(e)}
-
-    async def cleanup_old_cache(self, max_age_hours: int = 48):
-        """Clean up expired cache entries.
-
-        Args:
-            max_age_hours: Maximum cache age in hours.
-        """
-        try:
-            logger.info(f"Cleaning up beatmap cache older than {max_age_hours} hours")
-            # Redis auto-cleans expired keys, this is mainly for logging
-            keys = await scan_keys(self.redis, "beatmap:*:raw")
-            logger.info(f"Current cache contains {len(keys)} beatmaps")
-        except Exception as e:
-            logger.error(f"Error during cache cleanup: {e}")
 
 
 # Global cache service instance
