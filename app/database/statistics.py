@@ -16,6 +16,7 @@ from ._base import DatabaseModel, included, ondemand
 from .rank_history import RankHistory
 
 from pydantic import field_validator
+from sqlalchemy import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Relationship, col, func, select
@@ -132,10 +133,11 @@ class UserStatisticsModel(DatabaseModel[UserStatisticsDict]):
         if rank_changes is not None:
             return rank_changes.get(statistics.user_id, 0)
         global_rank = await get_rank(session, statistics)
+        since = (utcnow() - timedelta(days=30)).date()
         rank_best = (
             await session.exec(
                 select(func.max(RankHistory.rank)).where(
-                    RankHistory.date > utcnow() - timedelta(days=30),
+                    RankHistory.date > since,
                     RankHistory.user_id == statistics.user_id,
                     RankHistory.mode == statistics.mode,
                 )
@@ -192,6 +194,21 @@ class UserStatistics(AsyncAttrs, UserStatisticsModel, table=True):
     user: Mapped["User"] = Relationship(back_populates="statistics")
 
 
+def history_rank_wheres(ruleset: GameMode) -> list[ColumnElement[bool]]:
+    """Build the filter shared by the daily rank-history writer and ``get_rank``.
+
+    Restricted users are included: the daily rank task ranks every ranked user
+    with PP, so the 30-day rank delta must compare historical ranks with
+    current ranks computed under the same eligibility rules. Displayed ranking
+    rows keep excluding restricted users.
+    """
+    return [
+        col(UserStatistics.mode) == ruleset,
+        col(UserStatistics.pp) > 0,
+        col(UserStatistics.is_ranked).is_(True),
+    ]
+
+
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:
     """Get the global or country rank for a user's statistics.
 
@@ -205,9 +222,10 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
     """
     from .user import User
 
+    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
     query = select(
         UserStatistics.user_id,
-        func.row_number().over(order_by=col(UserStatistics.pp).desc()).label("rank"),
+        func.row_number().over(order_by=pp_order).label("rank"),
     ).where(
         UserStatistics.mode == statistics.mode,
         UserStatistics.pp > 0,

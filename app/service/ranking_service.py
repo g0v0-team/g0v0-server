@@ -18,7 +18,7 @@ from typing import Any, Literal, cast
 from app.database.best_scores import BestScore
 from app.database.rank_history import RankHistory
 from app.database.score import Score, ScoreModel, get_best_ids
-from app.database.statistics import UserStatistics, UserStatisticsModel
+from app.database.statistics import UserStatistics, UserStatisticsModel, history_rank_wheres
 from app.database.user import User
 from app.helpers import utcnow
 from app.models.score import GameMode
@@ -202,6 +202,7 @@ async def _batch_ranks(
     *,
     country: str | None = None,
     per_user_country: bool = False,
+    include_restricted: bool = False,
 ) -> dict[int, int]:
     """PP rank of the given users, evaluated in a single window query.
 
@@ -212,6 +213,9 @@ async def _batch_ranks(
         country: Country code to rank within (ignored when
             ``per_user_country`` is set).
         per_user_country: If set, each user is ranked within their own country.
+        include_restricted: If set, rank with the historical eligibility rules
+            (restricted users included), matching ``RankHistory`` and
+            ``get_rank``.
 
     Returns:
         Mapping of user id to rank; users missing from the mapping are unranked.
@@ -221,24 +225,23 @@ async def _batch_ranks(
 
     pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
     if per_user_country:
+        country_wheres = history_rank_wheres(ruleset)
+        if not include_restricted:
+            country_wheres.append(~User.is_restricted_query(col(UserStatistics.user_id)))
         inner = (
             select(
                 col(UserStatistics.user_id).label("user_id"),
                 func.row_number().over(partition_by=col(User.country_code), order_by=pp_order).label("rank"),
             )
             .join(User, col(User.id) == col(UserStatistics.user_id))
-            .where(
-                col(UserStatistics.mode) == ruleset,
-                col(UserStatistics.pp) > 0,
-                col(UserStatistics.is_ranked).is_(True),
-                ~User.is_restricted_query(col(UserStatistics.user_id)),
-            )
+            .where(*country_wheres)
         )
     else:
+        wheres = history_rank_wheres(ruleset) if include_restricted else ranking_wheres(ruleset, country)
         inner = select(
             col(UserStatistics.user_id).label("user_id"),
             func.row_number().over(order_by=pp_order).label("rank"),
-        ).where(*ranking_wheres(ruleset, country))
+        ).where(*wheres)
 
     subq = inner.subquery()
     rows = (await session.exec(select(subq.c.user_id, subq.c.rank).where(subq.c.user_id.in_(user_ids)))).all()
@@ -255,13 +258,21 @@ async def batch_country_ranks(session: AsyncSession, ruleset: GameMode, user_ids
     return await _batch_ranks(session, ruleset, user_ids, per_user_country=True)
 
 
+async def batch_history_ranks(session: AsyncSession, ruleset: GameMode, user_ids: Sequence[int]) -> dict[int, int]:
+    """Current PP rank of the given users as recorded by the daily rank task.
+
+    Restricted users are included so historical ``RankHistory`` entries and the
+    current rank used for the 30-day delta share the same eligibility rules.
+    """
+    return await _batch_ranks(session, ruleset, user_ids, include_restricted=True)
+
+
 async def _rank_changes_since_30_days(
     session: AsyncSession,
     ruleset: GameMode,
     user_ids: Sequence[int],
-    global_ranks: Mapping[int, int | None],
 ) -> dict[int, int]:
-    """Rank change over the last 30 days for a page, batched in one query."""
+    """Rank change over the last 30 days for a page, batched in two queries."""
     since = (utcnow() - timedelta(days=30)).date()
     best_rows = (
         await session.exec(
@@ -275,10 +286,11 @@ async def _rank_changes_since_30_days(
         )
     ).all()
     best_ranks = {int(user_id): int(rank) for user_id, rank in best_rows if rank is not None}
+    current_ranks = await batch_history_ranks(session, ruleset, user_ids)
 
     changes: dict[int, int] = {}
     for user_id in user_ids:
-        current = global_ranks.get(user_id)
+        current = current_ranks.get(user_id)
         best = best_ranks.get(user_id)
         changes[user_id] = best - current if (best is not None and current is not None) else 0
     return changes
@@ -331,9 +343,21 @@ async def fetch_ranking_page(
     global_ranks: Mapping[int, int | None]
     country_ranks: Mapping[int, int | None] | None = None
     if rank_map is not None:
-        global_ranks = {user_id: rank_map.global_ranks.get(user_id) for user_id in user_ids}
+        global_map: dict[int, int | None] = {user_id: rank_map.global_ranks.get(user_id) for user_id in user_ids}
+        # The shared map is built before the page is queried, so a user who
+        # gained PP or left the ranked set in between can be missing from it.
+        # Fill those gaps with a page-scoped batch query instead of caching a
+        # null rank.
+        missing_global = [user_id for user_id in user_ids if global_map[user_id] is None]
+        if missing_global:
+            global_map.update(await batch_global_ranks(session, ruleset, missing_global))
+        global_ranks = global_map
         if country:
-            country_ranks = {user_id: rank_map.country_ranks.get(user_id) for user_id in user_ids}
+            country_map: dict[int, int | None] = {user_id: rank_map.country_ranks.get(user_id) for user_id in user_ids}
+            missing_country = [user_id for user_id in user_ids if country_map[user_id] is None]
+            if missing_country:
+                country_map.update(await batch_country_ranks(session, ruleset, missing_country))
+            country_ranks = country_map
     else:
         global_ranks = await batch_global_ranks(session, ruleset, user_ids)
         if country:
@@ -343,7 +367,7 @@ async def fetch_ranking_page(
     rank_changes: Mapping[int, int] | None = None
     if type == "performance":
         includes.append("rank_change_since_30_days")
-        rank_changes = await _rank_changes_since_30_days(session, ruleset, user_ids, global_ranks)
+        rank_changes = await _rank_changes_since_30_days(session, ruleset, user_ids)
     if country:
         includes.append("country_rank")
 
