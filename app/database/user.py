@@ -4,6 +4,7 @@ This module provides models for users including profile data,
 statistics, relationships, and transformation logic.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
 from typing import TYPE_CHECKING, ClassVar, Literal, NotRequired, TypedDict, overload
@@ -565,11 +566,19 @@ class UserModel(DatabaseModel[UserDict]):
         obj: "User",
         ruleset: GameMode | None = None,
         includes: list[str] | None = None,
+        global_ranks: Mapping[int, int | None] | None = None,
+        country_ranks: Mapping[int, int | None] | None = None,
     ) -> "UserStatisticsDict | None":
         mode = ruleset or obj.playmode
         for stat in await obj.awaitable_attrs.statistics:
             if stat.mode == mode:
-                return await UserStatisticsModel.transform(stat, user_country=obj.country_code, includes=includes)
+                return await UserStatisticsModel.transform(
+                    stat,
+                    user_country=obj.country_code,
+                    includes=includes,
+                    global_ranks=global_ranks,
+                    country_ranks=country_ranks,
+                )
         return None
 
     @ondemand

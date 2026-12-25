@@ -3,7 +3,8 @@
 Caches user information with hot caching and real-time refresh capabilities.
 """
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Mapping, Sequence
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -16,8 +17,10 @@ from app.dependencies.database import with_db
 from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
+from app.service.ranking_service import compute_profile_rank_map
 
 from redis.asyncio import Redis
+from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -26,6 +29,11 @@ if TYPE_CHECKING:
 
 # Batch size for UNLINK so a large invalidation never becomes one huge command.
 UNLINK_BATCH_SIZE = 500
+
+# Preloading full profiles is query-heavy per user, so users are split into
+# chunks processed by dedicated sessions with bounded concurrency.
+PRELOAD_CHUNK_SIZE = 25
+PRELOAD_CONCURRENCY = 4
 
 
 async def _unlink_in_batches(redis: Redis, keys: Sequence[bytes | str]) -> int:
@@ -406,39 +414,93 @@ class UserCacheService:
         except Exception as e:
             logger.error(f"Error invalidating user beatmapsets cache: {e}")
 
-    async def preload_user_cache(self, session: AsyncSession, user_ids: list[int]):
-        """Preload user cache."""
-        if self._refreshing:
+    async def preload_user_cache(self, user_ids: list[int]):
+        """Preload full profile cache for a list of users.
+
+        Ranks are computed once per ruleset for every preloaded user instead of
+        running a window query per user, related collections are eager-loaded,
+        and users are processed in chunks with their own sessions and bounded
+        concurrency (a single shared session forces serial transforms).
+        """
+        if not user_ids or self._refreshing:
             return
 
         self._refreshing = True
         try:
             logger.info(f"Preloading cache for {len(user_ids)} users")
 
-            # Batch fetch users
-            users = (await session.exec(select(User).where(col(User.id).in_(user_ids)))).all()
+            async with with_db() as session:
+                playmode_rows = (
+                    await session.exec(select(User.id, User.playmode).where(col(User.id).in_(user_ids)))
+                ).all()
+                user_modes = {int(user_id): GameMode(mode) for user_id, mode in playmode_rows if mode is not None}
+                modes = set(user_modes.values())
+                rank_maps = {mode: await compute_profile_rank_map(session, mode) for mode in modes}
 
-            # Serialize user info caching to avoid concurrent database access issues
-            cached_count = 0
-            for user in users:
-                if user.id != BANCHOBOT_ID:
+            chunks = [user_ids[i : i + PRELOAD_CHUNK_SIZE] for i in range(0, len(user_ids), PRELOAD_CHUNK_SIZE)]
+            semaphore = asyncio.Semaphore(PRELOAD_CONCURRENCY)
+
+            async def preload_chunk(chunk: list[int]) -> int:
+                async with semaphore:
+                    cached = 0
                     try:
-                        await self._cache_single_user(user)
-                        cached_count += 1
+                        async with with_db() as session:
+                            users = (
+                                await session.exec(
+                                    select(User)
+                                    .where(col(User.id).in_(chunk))
+                                    .options(
+                                        selectinload(User.statistics),
+                                        selectinload(User.monthly_playcounts),
+                                        selectinload(User.replays_watched_counts),
+                                        selectinload(User.account_history),
+                                        selectinload(User.daily_challenge_stats),
+                                        selectinload(User.achievement),
+                                        selectinload(User.user_preference),
+                                        selectinload(User.team_membership),
+                                    )
+                                )
+                            ).all()
+                            for user in users:
+                                if user.id == BANCHOBOT_ID:
+                                    continue
+                                try:
+                                    ranks = rank_maps.get(user_modes.get(int(user.id), user.playmode))
+                                    await self._cache_single_user(
+                                        user,
+                                        global_ranks=ranks.global_ranks if ranks else {},
+                                        country_ranks=ranks.country_ranks if ranks else {},
+                                    )
+                                    cached += 1
+                                except Exception as e:
+                                    logger.error(f"Failed to cache user {user.id}: {e}")
                     except Exception as e:
-                        logger.error(f"Failed to cache user {user.id}: {e}")
+                        logger.error(f"Failed to preload user cache chunk: {e}")
+                    return cached
 
-            logger.info(f"Preloaded cache for {cached_count} users")
+            results = await asyncio.gather(*(preload_chunk(chunk) for chunk in chunks))
+            logger.info(f"Preloaded cache for {sum(results)} users")
 
         except Exception as e:
             logger.error(f"Error preloading user cache: {e}")
         finally:
             self._refreshing = False
 
-    async def _cache_single_user(self, user: User):
+    async def _cache_single_user(
+        self,
+        user: User,
+        *,
+        global_ranks: Mapping[int, int | None] | None = None,
+        country_ranks: Mapping[int, int | None] | None = None,
+    ):
         """Cache a single user."""
         try:
-            user_resp = await UserModel.transform(user, includes=User.USER_INCLUDES)
+            user_resp = await UserModel.transform(
+                user,
+                includes=User.USER_INCLUDES,
+                global_ranks=global_ranks,
+                country_ranks=country_ranks,
+            )
 
             # Apply asset proxy processing
             if settings.enable_asset_proxy:

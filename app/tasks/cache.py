@@ -101,7 +101,7 @@ async def schedule_user_cache_preload_task() -> None:
 
             if active_user_ids:
                 user_ids = [row[0] for row in active_user_ids]
-                await cache_service.preload_user_cache(session, user_ids)
+                await cache_service.preload_user_cache(user_ids)
                 logger.info(f"Preloaded cache for {len(user_ids)} active users")
             else:
                 logger.info("No active users found for cache preload")
@@ -142,7 +142,7 @@ async def schedule_user_cache_warmup_task() -> None:
 
                     if top_users:
                         user_ids = list(top_users)
-                        await cache_service.preload_user_cache(session, user_ids)
+                        await cache_service.preload_user_cache(user_ids)
                         logger.info(f"Warmed cache for top 100 users in {mode}")
 
                         await asyncio.sleep(1)
