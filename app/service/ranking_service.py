@@ -15,7 +15,9 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Literal, cast
 
+from app.database.best_scores import BestScore
 from app.database.rank_history import RankHistory
+from app.database.score import Score, ScoreModel, get_best_ids
 from app.database.statistics import UserStatistics, UserStatisticsModel
 from app.database.user import User
 from app.helpers import utcnow
@@ -31,6 +33,7 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 RANKING_PAGE_SIZE = 50
+TOP_SCORE_PAGE_SIZE = 50
 RankingType = Literal["performance", "score"]
 
 
@@ -127,6 +130,42 @@ async def count_ranking(session: AsyncSession, ruleset: GameMode, country: str |
         select(func.count()).select_from(UserStatistics).where(*ranking_wheres(ruleset, country))
     )
     return int(result.one())
+
+
+async def compute_profile_rank_map(session: AsyncSession, ruleset: GameMode) -> RankMap:
+    """Compute global and per-country PP ranks for profile statistics in bulk.
+
+    Unlike :func:`compute_rank_map`, this matches the filters of
+    :func:`app.database.statistics.get_rank`: restricted users are included, so
+    passing the map to ``UserStatisticsModel.transform`` yields the same ranks
+    as the per-user fallback query.
+    """
+    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
+    query = (
+        select(
+            col(UserStatistics.user_id),
+            col(User.country_code),
+            func.row_number().over(order_by=pp_order).label("global_rank"),
+            func.row_number().over(partition_by=col(User.country_code), order_by=pp_order).label("country_rank"),
+        )
+        .join(User, col(User.id) == col(UserStatistics.user_id))
+        .where(
+            col(UserStatistics.mode) == ruleset,
+            col(UserStatistics.pp) > 0,
+            col(UserStatistics.is_ranked).is_(True),
+        )
+    )
+    rows = (await session.exec(query)).all()
+
+    rank_map = RankMap()
+    for user_id, country_code, global_rank, country_rank in rows:
+        rank_map.global_ranks[int(user_id)] = int(global_rank)
+        if country_code:
+            rank_map.country_ranks[int(user_id)] = int(country_rank)
+        elif country_code is None:
+            # get_rank(country=None) falls back to the global rank.
+            rank_map.country_ranks[int(user_id)] = int(global_rank)
+    return rank_map
 
 
 async def compute_rank_map(session: AsyncSession, ruleset: GameMode) -> RankMap:
@@ -316,3 +355,44 @@ async def fetch_ranking_page(
         rank_changes=rank_changes,
     )
     return cast("list[dict[str, Any]]", rows), total
+
+
+async def fetch_top_scores_page(
+    session: AsyncSession,
+    ruleset: GameMode,
+    page: int = 1,
+) -> list[dict[str, Any]]:
+    """Query and serialize one page of top scores.
+
+    Pages are offset-based with a deterministic ``(pp, id)`` order so ties
+    never duplicate or skip scores across pages. Relations used by the score
+    transform are eager-loaded and ``best_id`` is batched into one window query
+    instead of running a window query per row.
+    """
+    wheres = [
+        col(Score.gamemode) == ruleset,
+        col(Score.id).in_(select(col(BestScore.score_id)).where(col(BestScore.gamemode) == ruleset)),
+    ]
+    scores = (
+        await session.exec(
+            select(Score)
+            .options(
+                selectinload(Score.beatmap),
+                selectinload(Score.user).selectinload(User.team_membership),
+            )
+            .where(*wheres)
+            .order_by(col(Score.pp).desc(), col(Score.id).desc())
+            .limit(TOP_SCORE_PAGE_SIZE)
+            .offset((page - 1) * TOP_SCORE_PAGE_SIZE)
+        )
+    ).all()
+    if not scores:
+        return []
+
+    best_ids = await get_best_ids(session, scores)
+    rows = await ScoreModel.transform_many(
+        scores,
+        includes=ScoreModel.DEFAULT_SCORE_INCLUDES,
+        best_ids=best_ids,
+    )
+    return cast("list[dict[str, Any]]", rows)
