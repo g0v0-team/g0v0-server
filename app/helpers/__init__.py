@@ -8,7 +8,6 @@ Modules:
     geoip: GeoLite2 database management and IP lookups.
     background_task: Background task management utilities.
     http: HTTP and API documentation utilities.
-    redis: Redis key scanning utilities.
     strings: String manipulation utilities.
     time: Date and time utilities.
     type: Type conversion utilities.
@@ -28,7 +27,6 @@ from .http import (
     check_image,
     extract_user_agent,
 )
-from .redis import SCAN_COUNT, scan_keys
 from .strings import (
     camel_to_snake,
     safe_json_dumps,
@@ -46,7 +44,6 @@ from .time import (
 from .type import type_is_optional
 
 __all__ = [
-    "SCAN_COUNT",
     "BackgroundTasks",
     "GeoIPHelper",
     "GeoIPLookupResult",
@@ -64,7 +61,6 @@ __all__ = [
     "replace_asset_urls",
     "run_in_threadpool",
     "safe_json_dumps",
-    "scan_keys",
     "snake_to_camel",
     "snake_to_pascal",
     "truncate",
