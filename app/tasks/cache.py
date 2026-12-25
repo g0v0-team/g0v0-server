@@ -60,10 +60,7 @@ async def refresh_ranking_cache() -> None:
 
         redis = get_redis()
 
-        from app.dependencies.database import with_db
-
-        async with with_db() as session:
-            await schedule_ranking_refresh_task(session, redis)
+        await schedule_ranking_refresh_task(redis)
 
         logger.info("Ranking cache refresh completed successfully")
 

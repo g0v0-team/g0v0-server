@@ -8,19 +8,19 @@ from typing import Annotated, Literal
 
 from app.config import settings
 from app.database import Team, TeamMember, User, UserStatistics
-from app.database.statistics import UserStatisticsModel, ranking_filter
+from app.database.statistics import UserStatisticsModel
 from app.dependencies.database import Database, get_redis
 from app.dependencies.user import get_optional_user
 from app.helpers import api_doc
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
+from app.service.ranking_service import fetch_country_ranking, fetch_ranking_page
 
 from .router import router
 
 from fastapi import BackgroundTasks, Path, Query, Security
 from pydantic import BaseModel, Field
-from sqlmodel import col, func, select
-from sqlmodel.sql.expression import Select
+from sqlmodel import col, select
 
 
 class TeamStatistics(BaseModel):
@@ -330,47 +330,7 @@ async def get_country_ranking(
         return CountryResponse(ranking=[CountryStatistics.model_validate(item) for item in cached_data])
 
     # Cache miss, query from database
-    response = CountryResponse(ranking=[])
-    agg_rows = (
-        await session.exec(
-            # SQLModel's select() type overloads cover at most four entities.
-            Select(
-                col(User.country_code),
-                func.count(),
-                func.sum(UserStatistics.play_count),
-                func.sum(UserStatistics.ranked_score),
-                func.sum(UserStatistics.pp),
-            )
-            .join(User, col(User.id) == col(UserStatistics.user_id))
-            .where(
-                UserStatistics.mode == ruleset,
-                UserStatistics.pp > 0,
-                col(User.country_code).is_not(None),
-                User.country_code != "",
-                col(User.is_active).is_(True),
-                ~User.is_restricted_query(col(UserStatistics.user_id)),
-            )
-            .group_by(User.country_code)
-        )
-    ).all()
-
-    for country, active_users, total_play_count, total_ranked_score, pp in agg_rows:
-        if not country:
-            continue
-        response.ranking.append(
-            CountryStatistics(
-                code=country,
-                active_users=int(active_users or 0),
-                play_count=int(total_play_count or 0),
-                ranked_score=int(total_ranked_score or 0),
-                performance=round(float(pp or 0)),
-            )
-        )
-
-    if sort == "performance":
-        response.ranking.sort(key=lambda x: x.performance, reverse=True)
-    else:
-        response.ranking.sort(key=lambda x: x.ranked_score, reverse=True)
+    country_stats_list = await fetch_country_ranking(session, ruleset, sort)
 
     # Pagination
     page_size = 50
@@ -378,7 +338,7 @@ async def get_country_ranking(
     end_idx = start_idx + page_size
 
     # Get current page data
-    current_page_data = response.ranking[start_idx:end_idx]
+    current_page_data = [CountryStatistics.model_validate(item) for item in country_stats_list[start_idx:end_idx]]
 
     # Async cache data (don't wait for completion)
     cache_data = [item.model_dump() for item in current_page_data]
@@ -393,8 +353,7 @@ async def get_country_ranking(
     )
 
     # Return current page results
-    response.ranking = current_page_data
-    return response
+    return CountryResponse(ranking=current_page_data)
 
 
 @router.get(
@@ -450,31 +409,7 @@ async def get_user_ranking(
         }
 
     # Cache miss, query from database
-    eligible = ranking_filter(ruleset, country)
-    include = UserStatistics.RANKING_INCLUDES.copy()
-    if sort == "performance":
-        order_by = col(UserStatistics.pp).desc()
-        include.append("rank_change_since_30_days")
-    else:
-        order_by = col(UserStatistics.ranked_score).desc()
-    if country:
-        include.append("country_rank")
-
-    # Query total count
-    count_query = select(func.count()).select_from(UserStatistics).where(eligible)
-    total_count_result = await session.exec(count_query)
-    total_count = total_count_result.one()
-
-    statistics_list = await session.exec(
-        select(UserStatistics).where(eligible).order_by(order_by).limit(50).offset(50 * (page - 1))
-    )
-
-    # Transform to response format
-    ranking_data = []
-    user_country = current_user.country_code if current_user is not None else None
-    for statistics in statistics_list:
-        user_stats_resp = await UserStatisticsModel.transform(statistics, includes=include, user_country=user_country)
-        ranking_data.append(user_stats_resp)
+    ranking_data, total_count = await fetch_ranking_page(session, ruleset, sort, country=country, page=page)
 
     # Async cache data (don't wait for completion)
     # Use TTL setting from config
