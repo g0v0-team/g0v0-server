@@ -6,7 +6,8 @@ Caches user information with hot caching and real-time refresh capabilities.
 import asyncio
 from collections.abc import Mapping, Sequence
 import json
-from typing import TYPE_CHECKING, Any
+import time
+from typing import TYPE_CHECKING, Any, cast
 
 from app.config import settings
 from app.const import BANCHOBOT_ID
@@ -30,17 +31,33 @@ if TYPE_CHECKING:
 # Batch size for UNLINK so a large invalidation never becomes one huge command.
 UNLINK_BATCH_SIZE = 500
 
+# Bump when cached payload key formats change: entries written before the
+# bump become unreachable and expire on their own instead of lingering in the
+# cache without index membership.
+USER_CACHE_KEY_VERSION = "v2"
+
 # Preloading full profiles is query-heavy per user, so users are split into
 # chunks processed by dedicated sessions with bounded concurrency.
 PRELOAD_CHUNK_SIZE = 25
 PRELOAD_CONCURRENCY = 4
 
 
-async def _unlink_in_batches(redis: Redis, keys: Sequence[bytes | str]) -> int:
-    """Unlink keys in bounded batches, returning the number of removed keys."""
+async def _invalidate_indexed_keys(redis: Redis, index_key: str, keys: Sequence[bytes | str]) -> int:
+    """Remove index memberships and unlink the captured cache entries.
+
+    Each batch removes the memberships right before unlinking the payloads in
+    the same transaction. A concurrent writer registering a new member can
+    therefore never be left with a cached entry that is no longer indexed:
+    either its write lands before the batch (and is itself invalidated) or
+    after it (and its membership is preserved).
+    """
     removed = 0
     for start in range(0, len(keys), UNLINK_BATCH_SIZE):
-        removed += await redis.unlink(*keys[start : start + UNLINK_BATCH_SIZE])
+        batch = keys[start : start + UNLINK_BATCH_SIZE]
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.zrem(index_key, *batch)
+            pipe.unlink(*batch)
+            removed += int((await pipe.execute())[1])
     return removed
 
 
@@ -145,7 +162,7 @@ class UserCacheService:
         """Generate user scores cache key."""
         mode_part = f":{mode}" if mode else ""
         return (
-            f"user:{user_id}:scores:{score_type}{mode_part}:limit:{limit}:offset:"
+            f"user:{user_id}:scores:{USER_CACHE_KEY_VERSION}:{score_type}{mode_part}:limit:{limit}:offset:"
             f"{offset}:include_fail:{include_fail}:is_legacy:{is_legacy}"
         )
 
@@ -153,15 +170,15 @@ class UserCacheService:
         self, user_id: int, beatmapset_type: str, limit: int = 100, offset: int = 0
     ) -> str:
         """Generate user beatmapsets cache key."""
-        return f"user:{user_id}:beatmapsets:{beatmapset_type}:limit:{limit}:offset:{offset}"
+        return f"user:{user_id}:beatmapsets:{USER_CACHE_KEY_VERSION}:{beatmapset_type}:limit:{limit}:offset:{offset}"
 
     def _get_scores_index_key(self, user_id: int) -> str:
-        """Key of the set tracking cached score keys of a user."""
-        return f"user:{user_id}:cache_index:scores"
+        """Key of the sorted set tracking cached score keys of a user by expiry."""
+        return f"user:{user_id}:cache_index:{USER_CACHE_KEY_VERSION}:scores"
 
     def _get_beatmapsets_index_key(self, user_id: int) -> str:
-        """Key of the set tracking cached beatmapset keys of a user."""
-        return f"user:{user_id}:cache_index:beatmapsets"
+        """Key of the sorted set tracking cached beatmapset keys of a user by expiry."""
+        return f"user:{user_id}:cache_index:{USER_CACHE_KEY_VERSION}:beatmapsets"
 
     async def get_user_from_cache(
         self,
@@ -281,10 +298,12 @@ class UserCacheService:
                 scores_json_list = [score.model_dump_json() for score in scores]  # pyright: ignore[reportAttributeAccessIssue]
             cached_data = f"[{','.join(scores_json_list)}]"
             index_key = self._get_scores_index_key(user_id)
+            now = time.time()
             index_ttl = max(expire_seconds, settings.user_scores_cache_expire_seconds) + 60
             async with self.redis.pipeline(transaction=False) as pipe:
                 pipe.setex(cache_key, expire_seconds, cached_data)
-                pipe.sadd(index_key, cache_key)
+                pipe.zadd(index_key, {cache_key: now + expire_seconds})
+                pipe.zremrangebyscore(index_key, "-inf", now)
                 pipe.expire(index_key, index_ttl)
                 await pipe.execute()
             logger.debug(f"Cached user {user_id} scores ({score_type}) for {expire_seconds}s")
@@ -329,10 +348,12 @@ class UserCacheService:
                     serialized_beatmapsets.append(safe_json_dumps(bms))
             cached_data = f"[{','.join(serialized_beatmapsets)}]"
             index_key = self._get_beatmapsets_index_key(user_id)
+            now = time.time()
             index_ttl = max(expire_seconds, settings.user_beatmapsets_cache_expire_seconds) + 60
             async with self.redis.pipeline(transaction=False) as pipe:
                 pipe.setex(cache_key, expire_seconds, cached_data)
-                pipe.sadd(index_key, cache_key)
+                pipe.zadd(index_key, {cache_key: now + expire_seconds})
+                pipe.zremrangebyscore(index_key, "-inf", now)
                 pipe.expire(index_key, index_ttl)
                 await pipe.execute()
             logger.debug(f"Cached user {user_id} beatmapsets ({beatmapset_type}) for {expire_seconds}s")
@@ -362,53 +383,55 @@ class UserCacheService:
     def _scores_key_matches_mode(key: str, mode: GameMode) -> bool:
         """Whether a scores cache key belongs to the given mode.
 
-        Keys look like ``user:{id}:scores:{type}{:mode}:limit:...``; the mode
-        is the optional second segment after ``:scores:``.
+        Keys look like ``user:{id}:scores:{version}:{type}{:mode}:limit:...``;
+        the mode is the optional segment after ``{type}``.
         """
         _, _, remainder = key.partition(":scores:")
         if not remainder:
             return False
         score_type = remainder.split(":limit:", 1)[0]
+        _, _, score_type = score_type.partition(":")
         return score_type.endswith(f":{mode}")
 
     async def invalidate_user_scores_cache(self, user_id: int, mode: GameMode | None = None):
         """Invalidate user scores cache.
 
         Score cache keys embed query parameters and cannot be enumerated, so
-        they are tracked in a per-user index set instead of being looked up by
-        scanning the keyspace.
+        they are tracked in a per-user sorted set keyed by cache expiry instead
+        of being looked up by scanning the keyspace. Only the members captured
+        here are removed; members registered by concurrent writers stay in the
+        index.
         """
         try:
             index_key = self._get_scores_index_key(user_id)
-            keys = await self.redis.smembers(index_key)
+            keys = cast("list[bytes | str]", await self.redis.zrange(index_key, 0, -1))
             if not keys:
                 return
 
-            if mode is None:
-                removed = await _unlink_in_batches(self.redis, list(keys))
-                await self.redis.delete(index_key)
-            else:
-                matched = [key for key in keys if self._scores_key_matches_mode(_decode_key(key), mode)]
-                if not matched:
+            if mode is not None:
+                keys = [key for key in keys if self._scores_key_matches_mode(_decode_key(key), mode)]
+                if not keys:
                     return
-                removed = await _unlink_in_batches(self.redis, matched)
-                await self.redis.srem(index_key, *matched)
 
+            removed = await _invalidate_indexed_keys(self.redis, index_key, keys)
             if removed:
                 logger.info(f"Invalidated {removed} score cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user scores cache: {e}")
 
     async def invalidate_user_beatmapsets_cache(self, user_id: int):
-        """Invalidate user beatmapsets cache via the per-user index set."""
+        """Invalidate user beatmapsets cache via the per-user index.
+
+        Only the captured index members are removed and unlinked so entries
+        registered by concurrent writers keep their index membership.
+        """
         try:
             index_key = self._get_beatmapsets_index_key(user_id)
-            keys = await self.redis.smembers(index_key)
+            keys = cast("list[bytes | str]", await self.redis.zrange(index_key, 0, -1))
             if not keys:
                 return
 
-            removed = await _unlink_in_batches(self.redis, list(keys))
-            await self.redis.delete(index_key)
+            removed = await _invalidate_indexed_keys(self.redis, index_key, keys)
             if removed:
                 logger.info(f"Invalidated {removed} beatmapset cache entries for user {user_id}")
         except Exception as e:
@@ -433,8 +456,7 @@ class UserCacheService:
                 playmode_rows = (
                     await session.exec(select(User.id, User.playmode).where(col(User.id).in_(user_ids)))
                 ).all()
-                user_modes = {int(user_id): GameMode(mode) for user_id, mode in playmode_rows if mode is not None}
-                modes = set(user_modes.values())
+                modes = {GameMode(mode) for _, mode in playmode_rows if mode is not None}
                 rank_maps = {mode: await compute_profile_rank_map(session, mode) for mode in modes}
 
             chunks = [user_ids[i : i + PRELOAD_CHUNK_SIZE] for i in range(0, len(user_ids), PRELOAD_CHUNK_SIZE)]
@@ -465,11 +487,11 @@ class UserCacheService:
                                 if user.id == BANCHOBOT_ID:
                                     continue
                                 try:
-                                    ranks = rank_maps.get(user_modes.get(int(user.id), user.playmode))
+                                    ranks = rank_maps.get(user.playmode)
                                     await self._cache_single_user(
                                         user,
-                                        global_ranks=ranks.global_ranks if ranks else {},
-                                        country_ranks=ranks.country_ranks if ranks else {},
+                                        global_ranks=ranks.global_ranks if ranks else None,
+                                        country_ranks=ranks.country_ranks if ranks else None,
                                     )
                                     cached += 1
                                 except Exception as e:
