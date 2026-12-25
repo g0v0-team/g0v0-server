@@ -3,6 +3,7 @@
 Caches user information with hot caching and real-time refresh capabilities.
 """
 
+from collections.abc import Sequence
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -12,7 +13,7 @@ from app.database import User
 from app.database.score import LegacyScoreResp
 from app.database.user import UserDict, UserModel
 from app.dependencies.database import with_db
-from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, scan_keys, utcnow
+from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
 
@@ -22,6 +23,21 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
     pass
+
+# Batch size for UNLINK so a large invalidation never becomes one huge command.
+UNLINK_BATCH_SIZE = 500
+
+
+async def _unlink_in_batches(redis: Redis, keys: Sequence[bytes | str]) -> int:
+    """Unlink keys in bounded batches, returning the number of removed keys."""
+    removed = 0
+    for start in range(0, len(keys), UNLINK_BATCH_SIZE):
+        removed += await redis.unlink(*keys[start : start + UNLINK_BATCH_SIZE])
+    return removed
+
+
+def _decode_key(key: bytes | str) -> str:
+    return key.decode("utf-8") if isinstance(key, bytes) else key
 
 
 class UserCacheService:
@@ -74,14 +90,19 @@ class UserCacheService:
             logger.error(f"Error caching V1 user: {e}")
 
     async def invalidate_v1_user_cache(self, user_id: int):
-        """Invalidate V1 user cache."""
+        """Invalidate V1 user cache.
+
+        Keys are fully enumerable (profile plus one per ruleset), so delete
+        them directly instead of scanning the keyspace.
+        """
         try:
-            # Delete V1 user info cache
-            pattern = f"v1_user:{user_id}*"
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} V1 cache entries for user {user_id}")
+            keys = [
+                self._get_v1_user_cache_key(user_id),
+                *(self._get_v1_user_cache_key(user_id, mode) for mode in GameMode),
+            ]
+            removed = await self.redis.unlink(*keys)
+            if removed:
+                logger.info(f"Invalidated {removed} V1 cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating V1 user cache: {e}")
 
@@ -125,6 +146,14 @@ class UserCacheService:
     ) -> str:
         """Generate user beatmapsets cache key."""
         return f"user:{user_id}:beatmapsets:{beatmapset_type}:limit:{limit}:offset:{offset}"
+
+    def _get_scores_index_key(self, user_id: int) -> str:
+        """Key of the set tracking cached score keys of a user."""
+        return f"user:{user_id}:cache_index:scores"
+
+    def _get_beatmapsets_index_key(self, user_id: int) -> str:
+        """Key of the set tracking cached beatmapset keys of a user."""
+        return f"user:{user_id}:cache_index:beatmapsets"
 
     async def get_user_from_cache(
         self,
@@ -243,7 +272,13 @@ class UserCacheService:
             else:
                 scores_json_list = [score.model_dump_json() for score in scores]  # pyright: ignore[reportAttributeAccessIssue]
             cached_data = f"[{','.join(scores_json_list)}]"
-            await self.redis.setex(cache_key, expire_seconds, cached_data)
+            index_key = self._get_scores_index_key(user_id)
+            index_ttl = max(expire_seconds, settings.user_scores_cache_expire_seconds) + 60
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.setex(cache_key, expire_seconds, cached_data)
+                pipe.sadd(index_key, cache_key)
+                pipe.expire(index_key, index_ttl)
+                await pipe.execute()
             logger.debug(f"Cached user {user_id} scores ({score_type}) for {expire_seconds}s")
         except Exception as e:
             logger.error(f"Error caching user scores: {e}")
@@ -285,7 +320,13 @@ class UserCacheService:
                 else:
                     serialized_beatmapsets.append(safe_json_dumps(bms))
             cached_data = f"[{','.join(serialized_beatmapsets)}]"
-            await self.redis.setex(cache_key, expire_seconds, cached_data)
+            index_key = self._get_beatmapsets_index_key(user_id)
+            index_ttl = max(expire_seconds, settings.user_beatmapsets_cache_expire_seconds) + 60
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.setex(cache_key, expire_seconds, cached_data)
+                pipe.sadd(index_key, cache_key)
+                pipe.expire(index_key, index_ttl)
+                await pipe.execute()
             logger.debug(f"Cached user {user_id} beatmapsets ({beatmapset_type}) for {expire_seconds}s")
         except Exception as e:
             logger.error(f"Error caching user beatmapsets: {e}")
@@ -309,40 +350,59 @@ class UserCacheService:
         except Exception as e:
             logger.error(f"Error invalidating user cache: {e}")
 
-    async def invalidate_user_all_cache(self, user_id: int):
-        """Invalidate all user caches."""
-        try:
-            # Delete user info cache
-            pattern = f"user:{user_id}*"
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} all cache entries for user {user_id}")
-        except Exception as e:
-            logger.error(f"Error invalidating user all cache: {e}")
+    @staticmethod
+    def _scores_key_matches_mode(key: str, mode: GameMode) -> bool:
+        """Whether a scores cache key belongs to the given mode.
+
+        Keys look like ``user:{id}:scores:{type}{:mode}:limit:...``; the mode
+        is the optional second segment after ``:scores:``.
+        """
+        _, _, remainder = key.partition(":scores:")
+        if not remainder:
+            return False
+        score_type = remainder.split(":limit:", 1)[0]
+        return score_type.endswith(f":{mode}")
 
     async def invalidate_user_scores_cache(self, user_id: int, mode: GameMode | None = None):
-        """Invalidate user scores cache."""
+        """Invalidate user scores cache.
+
+        Score cache keys embed query parameters and cannot be enumerated, so
+        they are tracked in a per-user index set instead of being looked up by
+        scanning the keyspace.
+        """
         try:
-            # Delete user scores related cache
-            mode_pattern = f":{mode}" if mode else "*"
-            pattern = f"user:{user_id}:scores:*{mode_pattern}*"
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} score cache entries for user {user_id}")
+            index_key = self._get_scores_index_key(user_id)
+            keys = await self.redis.smembers(index_key)
+            if not keys:
+                return
+
+            if mode is None:
+                removed = await _unlink_in_batches(self.redis, list(keys))
+                await self.redis.delete(index_key)
+            else:
+                matched = [key for key in keys if self._scores_key_matches_mode(_decode_key(key), mode)]
+                if not matched:
+                    return
+                removed = await _unlink_in_batches(self.redis, matched)
+                await self.redis.srem(index_key, *matched)
+
+            if removed:
+                logger.info(f"Invalidated {removed} score cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user scores cache: {e}")
 
     async def invalidate_user_beatmapsets_cache(self, user_id: int):
-        """Invalidate user beatmapsets cache."""
+        """Invalidate user beatmapsets cache via the per-user index set."""
         try:
-            # Delete user beatmapsets related cache
-            pattern = f"user:{user_id}:beatmapsets:*"
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} beatmapset cache entries for user {user_id}")
+            index_key = self._get_beatmapsets_index_key(user_id)
+            keys = await self.redis.smembers(index_key)
+            if not keys:
+                return
+
+            removed = await _unlink_in_batches(self.redis, list(keys))
+            await self.redis.delete(index_key)
+            if removed:
+                logger.info(f"Invalidated {removed} beatmapset cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user beatmapsets cache: {e}")
 
@@ -425,16 +485,45 @@ class UserCacheService:
             logger.error(f"Error refreshing user cache on score submit: {e}")
 
     async def get_cache_stats(self) -> dict:
-        """Get cache statistics."""
-        try:
-            user_keys = await scan_keys(self.redis, "user:*")
-            v1_user_keys = await scan_keys(self.redis, "v1_user:*")
-            decoded_user_keys = [key.decode("utf-8") if isinstance(key, bytes) else key for key in user_keys]
-            decoded_v1_user_keys = [key.decode("utf-8") if isinstance(key, bytes) else key for key in v1_user_keys]
-            all_keys = decoded_user_keys + decoded_v1_user_keys
-            total_size = 0
+        """Get cache statistics.
 
-            for key in all_keys[:100]:  # Limit check count
+        Streams the keyspace with SCAN instead of materializing every key;
+        only the first 100 keys are sampled for the size estimate. SCAN may
+        report the same key twice across iterations, so counts are approximate.
+        """
+        try:
+            counts = {
+                "cached_users": 0,
+                "cached_v1_users": 0,
+                "cached_user_scores": 0,
+                "cached_user_beatmapsets": 0,
+            }
+            memory_keys: list[str] = []
+            total_entries = 0
+
+            async for raw_key in self.redis.scan_iter(match="user:*", count=1000):
+                key = _decode_key(raw_key)
+                if ":cache_index:" in key:
+                    continue
+                total_entries += 1
+                if ":scores:" in key:
+                    counts["cached_user_scores"] += 1
+                elif ":beatmapsets:" in key:
+                    counts["cached_user_beatmapsets"] += 1
+                else:
+                    counts["cached_users"] += 1
+                if len(memory_keys) < 100:
+                    memory_keys.append(key)
+
+            async for raw_key in self.redis.scan_iter(match="v1_user:*", count=1000):
+                key = _decode_key(raw_key)
+                total_entries += 1
+                counts["cached_v1_users"] += 1
+                if len(memory_keys) < 100:
+                    memory_keys.append(key)
+
+            total_size = 0
+            for key in memory_keys:
                 try:
                     size = await self.redis.memory_usage(key)
                     if size:
@@ -444,11 +533,8 @@ class UserCacheService:
                     continue
 
             return {
-                "cached_users": len([k for k in decoded_user_keys if ":scores:" not in k and ":beatmapsets:" not in k]),
-                "cached_v1_users": len([k for k in decoded_v1_user_keys if ":scores:" not in k]),
-                "cached_user_scores": len([k for k in decoded_user_keys if ":scores:" in k]),
-                "cached_user_beatmapsets": len([k for k in decoded_user_keys if ":beatmapsets:" in k]),
-                "total_cached_entries": len(all_keys),
+                **counts,
+                "total_cached_entries": total_entries,
                 "estimated_total_size_mb": (round(total_size / 1024 / 1024, 2) if total_size > 0 else 0),
                 "refreshing": self._refreshing,
             }
