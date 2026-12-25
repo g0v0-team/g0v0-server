@@ -32,10 +32,11 @@ jobs:
         with:
           python-version: 3.12
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Set up pnpm
+        uses: pnpm/setup@v3
         with:
-          node-version: "24"
+          version: ^12.0.0
+          runtime: node@24
 
       - name: Install dependencies
         run: |
@@ -50,8 +51,7 @@ jobs:
       - name: Run Prettier
         run: |
           cd wiki/src
-          npm install --save-dev prettier
-          npx prettier --write data/configuration/definition.json
+          pnpx prettier --write data/configuration/definition.json
 
       - name: Commit and push to documentation repository
         run: |
