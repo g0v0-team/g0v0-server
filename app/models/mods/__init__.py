@@ -29,6 +29,7 @@ from .performance import (
     check_settings,
     generate_ranked_mod_settings,
     init_ranked_mods,
+    mods_can_enter_leaderboard,
     mods_can_get_pp,
     mods_can_get_pp_vanilla,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "init_ranked_mods",
     "int_to_mods",
     "mod_to_save",
+    "mods_can_enter_leaderboard",
     "mods_can_get_pp",
     "mods_can_get_pp_vanilla",
     "mods_to_int",

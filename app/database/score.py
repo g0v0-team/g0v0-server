@@ -33,7 +33,14 @@ from app.models.model import (
     RespWithCursor,
     UTCBaseModel,
 )
-from app.models.mods import APIMod, get_mod_multiplier_calculator, get_speed_rate, mod_to_save, mods_can_get_pp
+from app.models.mods import (
+    APIMod,
+    get_mod_multiplier_calculator,
+    get_speed_rate,
+    mod_to_save,
+    mods_can_enter_leaderboard,
+    mods_can_get_pp,
+)
 from app.models.score import (
     GameMode,
     HitResult,
@@ -1149,7 +1156,8 @@ async def process_score(
     """  # noqa: E501
     gamemode = GameMode.from_int(info.ruleset_id).to_special_mode(info.mods)
     beatmap_id = score_token.beatmap_id
-    ranked = beatmap.beatmap_status.has_pp() or settings.enable_all_beatmap_pp
+    allow_leaderboard = mods_can_enter_leaderboard(info.mods)
+    ranked = (beatmap.beatmap_status.has_pp() or settings.enable_all_beatmap_pp) and allow_leaderboard
 
     score = Score(
         accuracy=info.accuracy,
@@ -1187,12 +1195,15 @@ async def process_score(
         client_version=score_token.client_version,
     )
 
-    try:
-        mod_multiplier_calculator = get_mod_multiplier_calculator(score, beatmap, score_token.client_version)
-        mod_multiplier = mod_multiplier_calculator.calculate()
-    except NotImplementedError:
-        mod_multiplier = 1.0
-    score.total_score = round(score.total_score_without_mods * mod_multiplier)
+    # SV1/SV2 use separate scoring/multiplier semantics and are excluded from leaderboards,
+    # so preserve the client-submitted total_score instead of recalculating with standardised multipliers.
+    if allow_leaderboard:
+        try:
+            mod_multiplier_calculator = get_mod_multiplier_calculator(score, beatmap, score_token.client_version)
+            mod_multiplier = mod_multiplier_calculator.calculate()
+        except NotImplementedError:
+            mod_multiplier = 1.0
+        score.total_score = round(score.total_score_without_mods * mod_multiplier)
 
     try:
         score.accuracy = calculate_accuracy(score)
@@ -1372,14 +1383,23 @@ async def _process_statistics(
     beatmap_length: int,
     beatmap_status: BeatmapRankStatus,
 ):
-    has_pp = beatmap_status.has_pp() or settings.enable_all_beatmap_pp
-    ranked = beatmap_status.ranked() or settings.enable_all_beatmap_pp
-    has_leaderboard = beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+    allow_leaderboard = mods_can_enter_leaderboard(score.mods)
+    has_pp = (beatmap_status.has_pp() or settings.enable_all_beatmap_pp) and allow_leaderboard
+    ranked = (beatmap_status.ranked() or settings.enable_all_beatmap_pp) and allow_leaderboard
+    has_leaderboard = (
+        beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+    ) and allow_leaderboard
 
     mod_for_save = mod_to_save(score.mods)
-    previous_score_best = await get_user_best_score_in_beatmap(session, score.beatmap_id, user.id, score.gamemode)
-    previous_score_best_mod = await get_user_best_score_with_mod_in_beatmap(
-        session, score.beatmap_id, user.id, mod_for_save, score.gamemode
+    previous_score_best = (
+        await get_user_best_score_in_beatmap(session, score.beatmap_id, user.id, score.gamemode)
+        if allow_leaderboard
+        else None
+    )
+    previous_score_best_mod = (
+        await get_user_best_score_with_mod_in_beatmap(session, score.beatmap_id, user.id, mod_for_save, score.gamemode)
+        if allow_leaderboard
+        else None
     )
     logger.debug(
         "Existing best scores for user {user_id} | global={global_id} mod={mod_id}",
@@ -1414,7 +1434,8 @@ async def _process_statistics(
     current_display_score = score.get_display_score()
     previous_display_score = previous_score_best.score.get_display_score() if previous_score_best else 0
 
-    statistics.total_score += current_display_score
+    if allow_leaderboard:
+        statistics.total_score += current_display_score
     difference = current_display_score - previous_display_score
     logger.debug(
         "Score delta computed for {score_id}: {difference} (display score in {mode} mode)",

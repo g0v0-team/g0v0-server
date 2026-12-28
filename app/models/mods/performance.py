@@ -1,5 +1,6 @@
 """Ranked-mod configuration and validation for PP eligibility checks."""
 
+from collections.abc import Sequence
 import hashlib
 import json
 from typing import Any, Literal
@@ -12,6 +13,8 @@ from .definition import API_MODS, APIMod
 
 from pydantic import ConfigDict, Field, create_model
 from pydantic.main import BaseModel
+
+_NON_LEADERBOARD_MODS: frozenset[str] = frozenset({"SV1", "SV2"})
 
 DEFAULT_RANKED_MODS = {
     0: {
@@ -176,6 +179,8 @@ def generate_ranked_mod_settings(enable_all: bool = False):
         for ruleset_id, ruleset_mods in API_MODS.items():
             result[ruleset_id] = {}
             for mod_acronym in ruleset_mods:
+                if mod_acronym in _NON_LEADERBOARD_MODS:
+                    continue
                 result[ruleset_id][mod_acronym] = {}
         if not enable_all:
             log("Mod").info("ENABLE_ALL_MODS_PP is deprecated, transformed to config/ranked_mods.json")
@@ -247,9 +252,17 @@ def check_settings(mod: APIMod, ranked_mods: RulesetRankedMods) -> bool:
         return False
 
 
+def mods_can_enter_leaderboard(mods: Sequence[APIMod | str]) -> bool:
+    """Return whether scores played with these mods are eligible for PP and leaderboards."""
+
+    return not any((m["acronym"] if isinstance(m, dict) else m) in _NON_LEADERBOARD_MODS for m in mods)
+
+
 def _mods_can_get_pp(ruleset_id: int, mods: list[APIMod], ranked_mods: RankedMods) -> bool:
     """Check if a mod list is PP-eligible under a given ranked-mod ruleset."""
 
+    if not mods_can_enter_leaderboard(mods):
+        return False
     for mod in mods:
         if app_settings.enable_rx and mod["acronym"] == "RX" and ruleset_id in {0, 1, 2}:
             continue
