@@ -489,12 +489,12 @@ async def get_user_beatmap_score(
     responses={
         200: api_doc(
             (
-                "All user scores on beatmap\n\n"
-                f"If `x-api-version >= {NEW_SCORE_FORMAT_VER}`, returns `Score` list, "
-                "otherwise returns `LegacyScoreResp` list."
+                f"The `scores` array contains `Score` entries for `x-api-version >= {NEW_SCORE_FORMAT_VER}` "
+                "and `LegacyScoreResp` entries for older versions."
             ),
-            list[ScoreModel] | list[LegacyScoreResp],
+            {"scores": list[ScoreModel] | list[LegacyScoreResp]},
             ScoreModel.DEFAULT_SCORE_INCLUDES,
+            name="BeatmapUserScores",
         )
     },
     name="Get all user beatmap scores",
@@ -507,7 +507,8 @@ async def get_user_all_beatmap_scores(
     user_id: Annotated[int, Path(description="User ID")],
     current_user: Annotated[User | None, Security(get_optional_user, scopes=["public"])],
     legacy_only: Annotated[bool | None, Query(description="Whether to only query Stable scores")] = None,
-    ruleset: Annotated[GameMode | None, Query(description="Specified ruleset (optional)")] = None,
+    ruleset: Annotated[GameMode | None, Query(description="Defaults to the beatmap's ruleset")] = None,
+    mode: Annotated[GameMode | None, Query(deprecated=True, description="Alias used when ruleset is omitted")] = None,
 ):
     """Get all user scores on a beatmap.
 
@@ -519,15 +520,17 @@ async def get_user_all_beatmap_scores(
         current_user: The authenticated user.
         legacy_only: Whether to only query Stable scores.
         ruleset: Optional game mode filter.
+        mode: Deprecated alias for ruleset.
 
     Returns:
-        list: All user scores on the beatmap.
+        dict: The user's scores for this beatmap and ruleset.
     """
+    selected_ruleset = ruleset or mode or select(Beatmap.mode).where(Beatmap.id == beatmap_id).scalar_subquery()
     all_user_scores = (
         await db.exec(
             select(Score)
             .where(
-                Score.gamemode == ruleset if ruleset is not None else True,
+                col(Score.gamemode) == selected_ruleset,
                 Score.beatmap_id == beatmap_id,
                 Score.user_id == user_id,
                 col(Score.passed).is_(True),
@@ -537,9 +540,12 @@ async def get_user_all_beatmap_scores(
         )
     ).all()
 
-    return [
-        await score.to_resp(db, api_version, includes=ScoreModel.DEFAULT_SCORE_INCLUDES) for score in all_user_scores
-    ]
+    return {
+        "scores": [
+            await score.to_resp(db, api_version, includes=ScoreModel.DEFAULT_SCORE_INCLUDES)
+            for score in all_user_scores
+        ]
+    }
 
 
 @router.get(
