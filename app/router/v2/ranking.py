@@ -20,6 +20,7 @@ from .router import router
 from fastapi import BackgroundTasks, Path, Query, Security
 from pydantic import BaseModel, Field
 from sqlmodel import col, func, select
+from sqlmodel.sql.expression import Select
 
 
 class TeamStatistics(BaseModel):
@@ -332,8 +333,9 @@ async def get_country_ranking(
     response = CountryResponse(ranking=[])
     agg_rows = (
         await session.exec(
-            select(
-                User.country_code,
+            # SQLModel's select() type overloads cover at most four entities.
+            Select(
+                col(User.country_code),
                 func.count(),
                 func.sum(UserStatistics.play_count),
                 func.sum(UserStatistics.ranked_score),
