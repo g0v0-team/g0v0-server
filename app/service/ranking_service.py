@@ -18,7 +18,7 @@ from typing import Any, Literal, cast
 from app.database.best_scores import BestScore
 from app.database.rank_history import RankHistory
 from app.database.score import Score, ScoreModel, get_best_ids
-from app.database.statistics import UserStatistics, UserStatisticsModel, history_rank_wheres
+from app.database.statistics import UserStatistics, UserStatisticsModel, history_rank_wheres, pp_rank_order
 from app.database.user import User
 from app.helpers import utcnow
 from app.models.score import GameMode
@@ -39,10 +39,16 @@ RankingType = Literal["performance", "score"]
 
 @dataclass(slots=True)
 class RankMap:
-    """Precomputed global and per-country PP ranks for one ruleset."""
+    """Precomputed global and per-country PP ranks for one ruleset.
+
+    ``history_global_ranks`` holds the ranks under historical eligibility
+    (restricted users included) so the 30-day rank delta can be computed
+    without re-running the whole-ruleset window query for every page.
+    """
 
     global_ranks: dict[int, int] = field(default_factory=dict)
     country_ranks: dict[int, int] = field(default_factory=dict)
+    history_global_ranks: dict[int, int] | None = None
 
 
 def ranking_wheres(ruleset: GameMode, country: str | None = None) -> list[ColumnElement[bool]]:
@@ -63,11 +69,11 @@ def ranking_wheres(ruleset: GameMode, country: str | None = None) -> list[Column
 
 
 def _ranking_order(type: RankingType) -> tuple[Any, ...]:
-    # user_id is the tie-breaker: without it MySQL may order tied rows
+    # user_id is the final tie-breaker: without it MySQL may order tied rows
     # differently between pages, so a user could be paged twice (or skipped)
     # and the positional rank would not match the rank windows.
     if type == "performance":
-        return (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
+        return pp_rank_order()
     return (col(UserStatistics.ranked_score).desc(), col(UserStatistics.user_id).asc())
 
 
@@ -140,7 +146,7 @@ async def compute_profile_rank_map(session: AsyncSession, ruleset: GameMode) -> 
     passing the map to ``UserStatisticsModel.transform`` yields the same ranks
     as the per-user fallback query.
     """
-    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
+    pp_order = pp_rank_order()
     query = (
         select(
             col(UserStatistics.user_id),
@@ -149,11 +155,7 @@ async def compute_profile_rank_map(session: AsyncSession, ruleset: GameMode) -> 
             func.row_number().over(partition_by=col(User.country_code), order_by=pp_order).label("country_rank"),
         )
         .join(User, col(User.id) == col(UserStatistics.user_id))
-        .where(
-            col(UserStatistics.mode) == ruleset,
-            col(UserStatistics.pp) > 0,
-            col(UserStatistics.is_ranked).is_(True),
-        )
+        .where(*history_rank_wheres(ruleset))
     )
     rows = (await session.exec(query)).all()
 
@@ -168,13 +170,30 @@ async def compute_profile_rank_map(session: AsyncSession, ruleset: GameMode) -> 
     return rank_map
 
 
+async def compute_history_global_ranks(session: AsyncSession, ruleset: GameMode) -> dict[int, int]:
+    """Global PP ranks under the historical eligibility rules.
+
+    Restricted users are included, matching the daily ``RankHistory`` writer.
+    Computed once per ruleset so pages do not each run the whole-ruleset window
+    query just to resolve the 30-day rank delta.
+    """
+    query = select(
+        col(UserStatistics.user_id),
+        func.row_number().over(order_by=pp_rank_order()).label("rank"),
+    ).where(*history_rank_wheres(ruleset))
+    rows = (await session.exec(query)).all()
+    return {int(user_id): int(rank) for user_id, rank in rows}
+
+
 async def compute_rank_map(session: AsyncSession, ruleset: GameMode) -> RankMap:
     """Compute global and per-country PP ranks for every ranked user.
 
     One window query per ruleset replaces one window query per serialized row:
     the windows are evaluated once for the whole refresh and then looked up.
+    The historical-eligibility ranks are computed once as well so cached pages
+    never re-run the window query for the 30-day rank delta.
     """
-    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
+    pp_order = pp_rank_order()
     query = (
         select(
             col(UserStatistics.user_id),
@@ -192,6 +211,7 @@ async def compute_rank_map(session: AsyncSession, ruleset: GameMode) -> RankMap:
         rank_map.global_ranks[int(user_id)] = int(global_rank)
         if country_code:
             rank_map.country_ranks[int(user_id)] = int(country_rank)
+    rank_map.history_global_ranks = await compute_history_global_ranks(session, ruleset)
     return rank_map
 
 
@@ -223,7 +243,7 @@ async def _batch_ranks(
     if not user_ids:
         return {}
 
-    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
+    pp_order = pp_rank_order()
     if per_user_country:
         country_wheres = history_rank_wheres(ruleset)
         if not include_restricted:
@@ -271,8 +291,14 @@ async def _rank_changes_since_30_days(
     session: AsyncSession,
     ruleset: GameMode,
     user_ids: Sequence[int],
+    current_ranks: Mapping[int, int] | None = None,
 ) -> dict[int, int]:
-    """Rank change over the last 30 days for a page, batched in two queries."""
+    """Rank change over the last 30 days for a page, batched in two queries.
+
+    ``current_ranks`` may hold the ranks precomputed once per ruleset (see
+    :func:`compute_history_global_ranks`); users missing from it are filled in
+    with a page-scoped batch query.
+    """
     since = (utcnow() - timedelta(days=30)).date()
     best_rows = (
         await session.exec(
@@ -286,11 +312,19 @@ async def _rank_changes_since_30_days(
         )
     ).all()
     best_ranks = {int(user_id): int(rank) for user_id, rank in best_rows if rank is not None}
-    current_ranks = await batch_history_ranks(session, ruleset, user_ids)
+
+    resolved_ranks: dict[int, int]
+    if current_ranks is None:
+        resolved_ranks = await batch_history_ranks(session, ruleset, user_ids)
+    else:
+        resolved_ranks = {user_id: current_ranks[user_id] for user_id in user_ids if user_id in current_ranks}
+        missing = [user_id for user_id in user_ids if user_id not in resolved_ranks]
+        if missing:
+            resolved_ranks.update(await batch_history_ranks(session, ruleset, missing))
 
     changes: dict[int, int] = {}
     for user_id in user_ids:
-        current = current_ranks.get(user_id)
+        current = resolved_ranks.get(user_id)
         best = best_ranks.get(user_id)
         changes[user_id] = best - current if (best is not None and current is not None) else 0
     return changes
@@ -367,7 +401,12 @@ async def fetch_ranking_page(
     rank_changes: Mapping[int, int] | None = None
     if type == "performance":
         includes.append("rank_change_since_30_days")
-        rank_changes = await _rank_changes_since_30_days(session, ruleset, user_ids)
+        rank_changes = await _rank_changes_since_30_days(
+            session,
+            ruleset,
+            user_ids,
+            current_ranks=rank_map.history_global_ranks if rank_map is not None else None,
+        )
     if country:
         includes.append("country_rank")
 

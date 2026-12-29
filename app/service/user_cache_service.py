@@ -380,18 +380,34 @@ class UserCacheService:
             logger.error(f"Error invalidating user cache: {e}")
 
     @staticmethod
-    def _scores_key_matches_mode(key: str, mode: GameMode) -> bool:
-        """Whether a scores cache key belongs to the given mode.
+    def _parse_scores_key(key: str) -> tuple[str, str | None] | None:
+        """Return ``(score_type, mode)`` parsed from a user scores cache key.
 
         Keys look like ``user:{id}:scores:{version}:{type}{:mode}:limit:...``;
-        the mode is the optional segment after ``{type}``.
+        ``mode`` is ``None`` when the request did not pass an explicit mode.
         """
-        _, _, remainder = key.partition(":scores:")
-        if not remainder:
+        _, sep, remainder = key.partition(":scores:")
+        if not sep:
+            return None
+        head = remainder.split(":limit:", 1)[0]
+        _, _, type_and_mode = head.partition(":")
+        score_type, mode_sep, key_mode = type_and_mode.partition(":")
+        if not score_type or (mode_sep and not key_mode):
+            return None
+        return score_type, key_mode or None
+
+    @classmethod
+    def _scores_key_matches_mode(cls, key: str, mode: GameMode) -> bool:
+        """Whether a scores cache key belongs to the given mode.
+
+        Entries cached without an explicit mode were computed for the user's
+        default playmode, so a mode-scoped invalidation removes them too.
+        """
+        parsed = cls._parse_scores_key(key)
+        if parsed is None:
             return False
-        score_type = remainder.split(":limit:", 1)[0]
-        _, _, score_type = score_type.partition(":")
-        return score_type.endswith(f":{mode}")
+        _, key_mode = parsed
+        return key_mode is None or key_mode == mode.value
 
     async def invalidate_user_scores_cache(self, user_id: int, mode: GameMode | None = None):
         """Invalidate user scores cache.

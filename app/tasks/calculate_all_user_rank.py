@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from app.database import RankHistory, UserStatistics
 from app.database.rank_history import RankTop
-from app.database.statistics import ranking_filter
+from app.database.statistics import pp_rank_order, ranking_filter
 from app.dependencies.database import with_db
 from app.dependencies.scheduler import get_scheduler
 from app.helpers import utcnow
@@ -36,12 +36,7 @@ async def calculate_user_rank(is_today: bool = False) -> None:
         for gamemode in GameMode:
             logger.info("Calculating ranks for {} on {}", gamemode.name, target_date)
             users = await session.exec(
-                select(UserStatistics)
-                .where(ranking_filter(gamemode))
-                .order_by(
-                    col(UserStatistics.pp).desc(),
-                    col(UserStatistics.user_id).asc(),
-                )
+                select(UserStatistics).where(ranking_filter(gamemode)).order_by(*pp_rank_order())
             )
             rank = 1
             processed_users = 0

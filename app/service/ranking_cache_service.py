@@ -69,9 +69,14 @@ class RankingCacheService:
         country_part = f":{country.upper()}" if country else ""
         return f"ranking:stats:{ruleset}:{type}{country_part}"
 
-    def _get_country_cache_key(self, ruleset: GameMode, page: int = 1) -> str:
+    def _get_country_cache_key(
+        self,
+        ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
+        page: int = 1,
+    ) -> str:
         """Generate country ranking cache key."""
-        return f"country_ranking:{ruleset}:page:{page}"
+        return f"country_ranking:{ruleset}:{sort}:page:{page}"
 
     def _get_country_stats_cache_key(self, ruleset: GameMode) -> str:
         """Generate country ranking statistics cache key."""
@@ -84,13 +89,24 @@ class RankingCacheService:
             version = version.decode("utf-8")
         return version or "0"
 
-    def _get_team_cache_key(self, ruleset: GameMode, page: int = 1, version: str = "0") -> str:
+    def _get_team_cache_key(
+        self,
+        ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
+        page: int = 1,
+        version: str = "0",
+    ) -> str:
         """Generate team ranking cache key for a cache generation."""
-        return f"team_ranking:v{version}:{ruleset}:page:{page}"
+        return f"team_ranking:v{version}:{ruleset}:{sort}:page:{page}"
 
-    def _get_team_stats_cache_key(self, ruleset: GameMode, version: str = "0") -> str:
+    def _get_team_stats_cache_key(
+        self,
+        ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
+        version: str = "0",
+    ) -> str:
         """Generate team ranking statistics cache key for a cache generation."""
-        return f"team_ranking:v{version}:stats:{ruleset}"
+        return f"team_ranking:v{version}:stats:{ruleset}:{sort}"
 
     async def get_cached_ranking(
         self,
@@ -171,11 +187,12 @@ class RankingCacheService:
     async def get_cached_country_ranking(
         self,
         ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
         page: int = 1,
     ) -> list[dict] | None:
         """Get cached country ranking data."""
         try:
-            cache_key = self._get_country_cache_key(ruleset, page)
+            cache_key = self._get_country_cache_key(ruleset, sort, page)
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -188,13 +205,14 @@ class RankingCacheService:
     async def cache_country_ranking(
         self,
         ruleset: GameMode,
+        sort: Literal["performance", "score"],
         ranking_data: list[dict],
         page: int = 1,
         ttl: int | None = None,
     ) -> None:
         """Cache country ranking data."""
         try:
-            cache_key = self._get_country_cache_key(ruleset, page)
+            cache_key = self._get_country_cache_key(ruleset, sort, page)
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
@@ -205,11 +223,12 @@ class RankingCacheService:
     async def get_cached_team_ranking(
         self,
         ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
         page: int = 1,
     ) -> list[dict] | None:
         """Get cached team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page, await self._get_team_version(ruleset))
+            cache_key = self._get_team_cache_key(ruleset, sort, page, await self._get_team_version(ruleset))
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -222,13 +241,14 @@ class RankingCacheService:
     async def cache_team_ranking(
         self,
         ruleset: GameMode,
+        sort: Literal["performance", "score"],
         ranking_data: list[dict],
         page: int = 1,
         ttl: int | None = None,
     ) -> None:
         """Cache team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page, await self._get_team_version(ruleset))
+            cache_key = self._get_team_cache_key(ruleset, sort, page, await self._get_team_version(ruleset))
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
@@ -236,10 +256,14 @@ class RankingCacheService:
         except Exception as e:
             logger.error(f"Error caching team ranking: {e}")
 
-    async def get_cached_team_stats(self, ruleset: GameMode) -> dict | None:
+    async def get_cached_team_stats(
+        self,
+        ruleset: GameMode,
+        sort: Literal["performance", "score"] = "performance",
+    ) -> dict | None:
         """Get cached team ranking statistics."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset, await self._get_team_version(ruleset))
+            cache_key = self._get_team_stats_cache_key(ruleset, sort, await self._get_team_version(ruleset))
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -252,12 +276,13 @@ class RankingCacheService:
     async def cache_team_stats(
         self,
         ruleset: GameMode,
+        sort: Literal["performance", "score"],
         stats: dict,
         ttl: int | None = None,
     ) -> None:
         """Cache team ranking statistics."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset, await self._get_team_version(ruleset))
+            cache_key = self._get_team_stats_cache_key(ruleset, sort, await self._get_team_version(ruleset))
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60 * 6
             await self.redis.set(cache_key, safe_json_dumps(stats), ex=ttl)
@@ -418,22 +443,27 @@ class RankingCacheService:
             # Cache statistics
             await self.cache_country_stats(ruleset, stats)
 
-            # Paginated data caching (50 countries per page)
+            # Paginated data caching (50 countries per page), for every sort the
+            # endpoint accepts so each sort has its own cache entry.
             page_size = 50
-            for page in range(1, max_pages + 1):
-                start_idx = (page - 1) * page_size
-                end_idx = start_idx + page_size
+            country_sorts: tuple[Literal["performance", "score"], ...] = ("performance", "score")
+            for sort in country_sorts:
+                sort_key = "performance" if sort == "performance" else "ranked_score"
+                sorted_countries = sorted(country_stats_list, key=lambda item: item[sort_key], reverse=True)
+                for page in range(1, max_pages + 1):
+                    start_idx = (page - 1) * page_size
+                    end_idx = start_idx + page_size
 
-                page_data = country_stats_list[start_idx:end_idx]
-                if not page_data:
-                    break  # No more data
+                    page_data = sorted_countries[start_idx:end_idx]
+                    if not page_data:
+                        break  # No more data
 
-                # Cache this page's data
-                await self.cache_country_ranking(ruleset, page_data, page)
+                    # Cache this page's data
+                    await self.cache_country_ranking(ruleset, sort, page_data, page)
 
-                # Add delay to avoid Redis overload
-                if page < max_pages and page_data:
-                    await asyncio.sleep(0.1)
+                    # Add delay to avoid Redis overload
+                    if page < max_pages and page_data:
+                        await asyncio.sleep(0.1)
 
             logger.info(f"Completed country ranking cache refresh for {ruleset}")
 
@@ -492,12 +522,13 @@ class RankingCacheService:
         # Ranks are identical for every ranking variant of a ruleset, so the
         # rank windows run once per ruleset and the page jobs look them up.
         rank_maps: dict[GameMode, RankMap] = {}
-        try:
-            async with with_db() as session:
-                for mode in game_modes:
+        for mode in game_modes:
+            try:
+                async with with_db() as session:
                     rank_maps[mode] = await compute_rank_map(session, mode)
-        except Exception as e:
-            logger.error(f"Failed to precompute ranking ranks: {e}")
+            except Exception as e:
+                # Jobs for this mode fall back to computing their own map.
+                logger.error(f"Failed to precompute ranking ranks for {mode}: {e}")
 
         jobs: list[Callable[[], Awaitable[None]]] = []
 

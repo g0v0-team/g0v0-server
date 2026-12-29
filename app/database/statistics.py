@@ -7,7 +7,7 @@ including PP, rank, play counts, and accuracy.
 from collections.abc import Mapping
 from datetime import timedelta
 import math
-from typing import TYPE_CHECKING, ClassVar, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
 from app.helpers import utcnow
 from app.models.score import GameMode
@@ -16,7 +16,7 @@ from ._base import DatabaseModel, included, ondemand
 from .rank_history import RankHistory
 
 from pydantic import field_validator
-from sqlalchemy import and_
+from sqlalchemy import ColumnElement, and_
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Relationship, col, func, select
@@ -209,9 +209,25 @@ def ranking_filter(mode: GameMode, country: str | None = None):
     return eligible
 
 
-def history_rank_wheres(ruleset: GameMode) -> list[object]:
+def history_rank_wheres(ruleset: GameMode) -> list[ColumnElement[bool]]:
     """Compatibility wrapper for the shared ranking filter."""
     return [ranking_filter(ruleset)]
+
+
+def pp_rank_order() -> tuple[Any, ...]:
+    """Ordering used by every PP rank, both current and historical.
+
+    ``total_score`` is kept as the first tie-breaker because it is the key the
+    daily rank-history writer used before ranks were stabilised; using the same
+    ordering keeps existing ``RankHistory`` snapshots comparable during the
+    30-day delta window. ``user_id`` makes the order deterministic when both PP
+    and total score are equal.
+    """
+    return (
+        col(UserStatistics.pp).desc(),
+        col(UserStatistics.total_score).desc(),
+        col(UserStatistics.user_id).asc(),
+    )
 
 
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:
@@ -225,10 +241,9 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
     Returns:
         The rank, or None if unranked.
     """
-    pp_order = (col(UserStatistics.pp).desc(), col(UserStatistics.user_id).asc())
     query = select(
         UserStatistics.user_id,
-        func.row_number().over(order_by=pp_order).label("rank"),
+        func.row_number().over(order_by=pp_rank_order()).label("rank"),
     ).where(ranking_filter(statistics.mode, country))
 
     subq = query.subquery()
