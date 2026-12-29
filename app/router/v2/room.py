@@ -501,7 +501,7 @@ async def get_room_leaderboard(
             {
                 "beatmaps": list[BeatmapModel],
                 "beatmapsets": list[BeatmapsetModel],
-                "current_playlist_item_id": int,
+                "current_playlist_item_id": int | None,
                 "events": list[MultiplayerEventResp],
                 "first_event_id": int,
                 "last_event_id": int,
@@ -549,11 +549,10 @@ async def get_room_events(
     query = select(MultiplayerEvent).where(MultiplayerEvent.room_id == room_id)
     reverse_order = after is None
     if after is not None:
-        query = query.where(col(MultiplayerEvent.id) > after).order_by(col(MultiplayerEvent.id).asc())
-    else:
-        if before is not None:
-            query = query.where(col(MultiplayerEvent.id) < before)
-        query = query.order_by(col(MultiplayerEvent.id).desc())
+        query = query.where(col(MultiplayerEvent.id) > after)
+    if before is not None:
+        query = query.where(col(MultiplayerEvent.id) < before)
+    query = query.order_by(col(MultiplayerEvent.id).asc() if after is not None else col(MultiplayerEvent.id).desc())
 
     events = list((await db.exec(query.limit(limit))).all())
     if reverse_order:
@@ -602,7 +601,7 @@ async def get_room_events(
 
     room_resp = await RoomModel.transform(room, includes=["current_playlist_item"])
     current_playlist_item = await Room.current_playlist_item(db, room)
-    current_playlist_item_id = current_playlist_item["id"] if current_playlist_item is not None else 0
+    current_playlist_item_id = current_playlist_item["id"] if current_playlist_item is not None else None
 
     users = await db.exec(select(User).where(col(User.id).in_(user_ids)))
     user_resps = [await UserModel.transform(user, includes=["country"]) for user in users]

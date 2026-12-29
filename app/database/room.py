@@ -32,6 +32,16 @@ from sqlmodel import Column, DateTime, Field, ForeignKey, Integer, Relationship,
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 
+def _played_at_sort_key(playlist: Playlist) -> datetime:
+    """Return a timezone-aware timestamp for ordering playlist items."""
+    played_at = playlist.played_at
+    if played_at is None:
+        return datetime.min.replace(tzinfo=UTC)
+    if played_at.tzinfo is None:
+        return played_at.replace(tzinfo=UTC)
+    return played_at
+
+
 class RoomDict(TypedDict):
     """TypedDict representation of a multiplayer room."""
 
@@ -128,10 +138,7 @@ class RoomModel(DatabaseModel[RoomDict]):
             if active:
                 selected = min(active, key=lambda playlist: playlist.playlist_order)
             else:
-                selected = max(
-                    playlists,
-                    key=lambda playlist: playlist.played_at or datetime.min.replace(tzinfo=UTC),
-                )
+                selected = max(playlists, key=_played_at_sort_key)
             return await PlaylistModel.transform(selected, includes=includes)
         return await PlaylistModel.transform(playlists[-1], includes=includes)
 
