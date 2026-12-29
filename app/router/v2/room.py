@@ -145,9 +145,6 @@ async def get_all_rooms(
                 "recent_participants",
             ],
         )
-        if category == RoomCategory.REALTIME:
-            resp["category"] = RoomCategory.NORMAL
-
         resp_list.append(resp)
 
     return resp_list
@@ -497,7 +494,7 @@ async def get_room_leaderboard(
     "/rooms/{room_id}/events",
     tags=["Rooms"],
     name="Get room events",
-    description="Get room event list (descending order, supports after/before range filtering).",
+    description="Get room event list in ascending order, supports after/before cursor filtering.",
     responses={
         200: api_doc(
             "Room events",
@@ -510,7 +507,7 @@ async def get_room_leaderboard(
                 "last_event_id": int,
                 "playlist_items": list[PlaylistModel],
                 "room": RoomModel,
-                "user": list[UserModel],
+                "users": list[UserModel],
             },
             ["country", "details", "scores"],
             name="RoomEventsResponse",
@@ -521,7 +518,7 @@ async def get_room_events(
     db: Database,
     room_id: Annotated[int, Path(..., description="Room ID")],
     current_user: Annotated[User | None, Security(get_optional_user, scopes=["public"])],
-    limit: Annotated[int, Query(ge=1, le=1000, description="Number of results to return (1-1000)")] = 100,
+    limit: Annotated[int, Query(description="Number of results to return (1-101, clamped)")] = 100,
     after: Annotated[int | None, Query(ge=0, description="Only include events with ID greater than this")] = None,
     before: Annotated[int | None, Query(ge=0, description="Only include events with ID less than this")] = None,
 ):
@@ -531,7 +528,7 @@ async def get_room_events(
         db: Database session dependency.
         room_id: The room ID.
         current_user: The authenticated user.
-        limit: Maximum number of events to return.
+        limit: Maximum number of events to return, clamped to 1-101.
         after: Only include events after this event ID.
         before: Only include events before this event ID.
 
@@ -539,26 +536,62 @@ async def get_room_events(
         dict: Room events with related beatmaps, beatmapsets, users, and playlist items.
 
     Raises:
-        RequestError: If the room is not found.
+        RequestError: If the room is not found or is not a realtime room.
     """
-    events = (
-        await db.exec(
-            select(MultiplayerEvent)
-            .where(
-                MultiplayerEvent.room_id == room_id,
-                col(MultiplayerEvent.id) > after if after is not None else True,
-                col(MultiplayerEvent.id) < before if before is not None else True,
-            )
-            .order_by(col(MultiplayerEvent.id).desc())
-            .limit(limit)
-        )
-    ).all()
+    room = (await db.exec(select(Room).where(Room.id == room_id))).first()
+    if room is None:
+        raise RequestError(ErrorType.ROOM_NOT_FOUND)
+    if room.category != RoomCategory.REALTIME:
+        raise RequestError(ErrorType.INVALID_REQUEST, status_code=422)
 
-    user_ids = set()
-    playlist_items = {}
-    beatmap_ids = set()
+    limit = max(1, min(limit, 101))
+
+    query = select(MultiplayerEvent).where(MultiplayerEvent.room_id == room_id)
+    reverse_order = after is None
+    if after is not None:
+        query = query.where(col(MultiplayerEvent.id) > after).order_by(col(MultiplayerEvent.id).asc())
+    else:
+        if before is not None:
+            query = query.where(col(MultiplayerEvent.id) < before)
+        query = query.order_by(col(MultiplayerEvent.id).desc())
+
+    events = list((await db.exec(query.limit(limit))).all())
+    if reverse_order:
+        events.reverse()
+
+    user_ids: set[int] = set()
+    playlist_items: dict[int, Playlist] = {}
+    beatmap_ids: set[int] = set()
 
     event_resps = []
+    for event in events:
+        event_resps.append(MultiplayerEventResp.from_db(event))
+        if event.user_id is not None:
+            user_ids.add(event.user_id)
+        if event.playlist_item_id is not None and event.playlist_item_id not in playlist_items:
+            playitem = (
+                await db.exec(
+                    select(Playlist).where(
+                        Playlist.id == event.playlist_item_id,
+                        Playlist.room_id == room_id,
+                    )
+                )
+            ).first()
+            if playitem is not None:
+                playlist_items[event.playlist_item_id] = playitem
+                beatmap_ids.add(playitem.beatmap_id)
+                scores = (
+                    await db.exec(
+                        select(Score).where(
+                            Score.playlist_item_id == event.playlist_item_id,
+                            Score.room_id == room_id,
+                        )
+                    )
+                ).all()
+                for score in scores:
+                    user_ids.add(score.user_id)
+                    beatmap_ids.add(score.beatmap_id)
+
     first_event_id, last_event_id = (
         await db.exec(
             select(func.min(MultiplayerEvent.id), func.max(MultiplayerEvent.id)).where(
@@ -567,40 +600,9 @@ async def get_room_events(
         )
     ).one()
 
-    current_playlist_item_id = 0
-    for event in events:
-        event_resps.append(MultiplayerEventResp.from_db(event))
-        if event.user_id:
-            user_ids.add(event.user_id)
-        if event.playlist_item_id is not None and (
-            playitem := (
-                await db.exec(
-                    select(Playlist).where(
-                        Playlist.id == event.playlist_item_id,
-                        Playlist.room_id == room_id,
-                    )
-                )
-            ).first()
-        ):
-            current_playlist_item_id = playitem.id
-            playlist_items[event.playlist_item_id] = playitem
-            beatmap_ids.add(playitem.beatmap_id)
-            scores = await db.exec(
-                select(Score).where(
-                    Score.playlist_item_id == event.playlist_item_id,
-                    Score.room_id == room_id,
-                )
-            )
-            for score in scores:
-                user_ids.add(score.user_id)
-                beatmap_ids.add(score.beatmap_id)
-
-    room = (await db.exec(select(Room).where(Room.id == room_id))).first()
-    if room is None:
-        raise RequestError(ErrorType.ROOM_NOT_FOUND)
     room_resp = await RoomModel.transform(room, includes=["current_playlist_item"])
-    if room.category == RoomCategory.REALTIME:
-        current_playlist_item_id = (await Room.current_playlist_item(db, room))["id"]
+    current_playlist_item = await Room.current_playlist_item(db, room)
+    current_playlist_item_id = current_playlist_item["id"] if current_playlist_item is not None else 0
 
     users = await db.exec(select(User).where(col(User.id).in_(user_ids)))
     user_resps = [await UserModel.transform(user, includes=["country"]) for user in users]
@@ -637,5 +639,5 @@ async def get_room_events(
         "last_event_id": last_event_id or 0,
         "playlist_items": playlist_items_resps,
         "room": room_resp,
-        "user": user_resps,
+        "users": user_resps,
     }
