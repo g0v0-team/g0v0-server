@@ -4,7 +4,7 @@ This module provides models for multiplayer rooms including playlists,
 participants, and room configuration.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import ClassVar, NotRequired, TypedDict
 
 from app.helpers import utcnow
@@ -24,12 +24,22 @@ from .playlists import Playlist, PlaylistDict, PlaylistModel
 from .room_participated_user import RoomParticipatedUser
 from .user import User, UserDict, UserModel
 
-from pydantic import field_validator
+from pydantic import field_serializer, field_validator
 from sqlalchemy import String
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import Column, DateTime, Field, ForeignKey, Integer, Relationship, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+
+def _played_at_sort_key(playlist: Playlist) -> datetime:
+    """Return a timezone-aware timestamp for ordering playlist items."""
+    played_at = playlist.played_at
+    if played_at is None:
+        return datetime.min.replace(tzinfo=UTC)
+    if played_at.tzinfo is None:
+        return played_at.replace(tzinfo=UTC)
+    return played_at
 
 
 class RoomDict(TypedDict):
@@ -110,6 +120,11 @@ class RoomModel(DatabaseModel[RoomDict]):
     async def has_password(_session: AsyncSession, room: "Room") -> bool:
         return bool(room.password)
 
+    @field_serializer("category")
+    def serialize_category(self, category: RoomCategory) -> RoomCategory:
+        """Expose the internal realtime category as normal in API responses."""
+        return RoomCategory.NORMAL if category == RoomCategory.REALTIME else category
+
     @ondemand
     @staticmethod
     async def current_playlist_item(
@@ -118,6 +133,13 @@ class RoomModel(DatabaseModel[RoomDict]):
         playlists = await room.awaitable_attrs.playlist
         if not playlists:
             return None
+        if room.category == RoomCategory.REALTIME:
+            active = [playlist for playlist in playlists if not playlist.expired]
+            if active:
+                selected = min(active, key=lambda playlist: playlist.playlist_order)
+            else:
+                selected = max(playlists, key=_played_at_sort_key)
+            return await PlaylistModel.transform(selected, includes=includes)
         return await PlaylistModel.transform(playlists[-1], includes=includes)
 
     @ondemand

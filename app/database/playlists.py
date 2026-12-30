@@ -3,7 +3,7 @@
 This module handles playlist items (beatmap selections) in multiplayer rooms.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from app.models.mods import APIMod
@@ -13,7 +13,7 @@ from ._base import DatabaseModel, OnDemand, ondemand
 from .beatmap import Beatmap, BeatmapDict, BeatmapModel
 
 from sqlalchemy.orm import Mapped
-from sqlmodel import JSON, BigInteger, Column, DateTime, Field, ForeignKey, Integer, Relationship, func, select
+from sqlmodel import JSON, BigInteger, Column, DateTime, Field, ForeignKey, Integer, Relationship, col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -38,6 +38,7 @@ class PlaylistDict(TypedDict):
     played_at: datetime | None
     win_condition: NotRequired[WinCondition]
     beatmap: NotRequired["BeatmapDict"]
+    details: NotRequired[dict[str, Any]]
     scores: NotRequired[list[dict[str, Any]]]
 
 
@@ -74,6 +75,36 @@ class PlaylistModel(DatabaseModel[PlaylistDict]):
     @staticmethod
     async def beatmap(_session: AsyncSession, playlist: "Playlist", includes: list[str] | None = None) -> BeatmapDict:
         return await BeatmapModel.transform(playlist.beatmap, includes=includes)
+
+    @ondemand
+    @staticmethod
+    async def details(session: AsyncSession, playlist: "Playlist") -> dict[str, Any]:
+        from .multiplayer_event import MultiplayerEvent
+
+        detail_event = (
+            await session.exec(
+                select(MultiplayerEvent)
+                .where(
+                    MultiplayerEvent.room_id == playlist.room_id,
+                    MultiplayerEvent.playlist_item_id == playlist.id,
+                    MultiplayerEvent.event_type == "game_started",
+                )
+                .order_by(col(MultiplayerEvent.id))
+                .limit(1)
+            )
+        ).first()
+
+        detail: dict[str, Any] = {}
+        if detail_event is not None and isinstance(detail_event.event_detail, dict):
+            detail.update(detail_event.event_detail)
+        if "room_type" not in detail:
+            detail["room_type"] = "head_to_head"
+
+        started_at = (detail_event or playlist).created_at
+        if isinstance(started_at, datetime) and started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=UTC)
+        detail["started_at"] = started_at
+        return detail
 
     @ondemand
     @staticmethod
