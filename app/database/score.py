@@ -6,6 +6,7 @@ scores, with support for PP calculations, leaderboards, and transformations.
 
 from collections.abc import Sequence
 from datetime import datetime
+from functools import lru_cache
 import json
 import math
 import sys
@@ -93,7 +94,7 @@ class ScoreDict(TypedDict):
     has_replay: bool
     max_combo: int
     passed: bool
-    pp: float
+    pp: float | None
     started_at: datetime
     total_score: int
     maximum_statistics: ScoreStatistics
@@ -368,6 +369,14 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
         _score: "Score",
     ) -> int:
         return 0
+
+    @classmethod
+    @lru_cache
+    def generate_typeddict(cls, includes: tuple[str, ...] | None = None) -> type[TypedDict]:  # pyright: ignore[reportInvalidTypeForm]
+        base = super().generate_typeddict(includes)
+        fields = dict(base.__annotations__)
+        fields["pp"] = float | None
+        return TypedDict(base.__name__, fields)  # pyright: ignore[reportArgumentType]
 
     @field_validator("maximum_statistics", mode="before")
     @classmethod

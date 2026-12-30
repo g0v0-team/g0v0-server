@@ -225,9 +225,11 @@ async def submit_score(
     resp = await ScoreModel.transform(
         score,
     )
+    if not score.processed:
+        resp["pp"] = None
     logger.info(
         f"Score {resp['id']} submitted by user {user_id}; beatmap={score.beatmap_id}, "
-        f"mode={score.gamemode}, passed={score.passed}, pp={score.pp}"
+        f"mode={score.gamemode}, passed={score.passed}, pp={resp['pp']}"
     )
     await db.commit()
     if created:
