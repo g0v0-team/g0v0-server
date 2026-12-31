@@ -129,9 +129,14 @@ async def get_team_ranking(
     redis = get_redis()
     cache_service = get_ranking_cache_service(redis)
 
+    # Capture the generation before reading anything: if a team mutation bumps
+    # it while this request is running, the stale page is still written under
+    # the generation it was read with instead of the new one.
+    team_version = await cache_service.get_team_version(ruleset)
+
     # Try to get data from cache (team rankings)
-    cached_data = await cache_service.get_cached_team_ranking(ruleset, sort, page)
-    cached_stats = await cache_service.get_cached_team_stats(ruleset, sort)
+    cached_data = await cache_service.get_cached_team_ranking(ruleset, sort, page, version=team_version)
+    cached_stats = await cache_service.get_cached_team_stats(ruleset, sort, version=team_version)
 
     if cached_data and cached_stats:
         # Return data from cache
@@ -203,7 +208,7 @@ async def get_team_ranking(
     cache_data = [item.model_dump() for item in current_page_data]
     stats_data = {"total": total_count}
 
-    # Create background task to cache data
+    # Create background task to cache data under the generation captured before the query
     background_tasks.add_task(
         cache_service.cache_team_ranking,
         ruleset,
@@ -211,6 +216,7 @@ async def get_team_ranking(
         cache_data,
         page,
         ttl=settings.ranking_cache_expire_minutes * 60,
+        version=team_version,
     )
 
     # Cache statistics
@@ -220,6 +226,7 @@ async def get_team_ranking(
         sort,
         stats_data,
         ttl=settings.ranking_cache_expire_minutes * 60,
+        version=team_version,
     )
 
     # Return current page results

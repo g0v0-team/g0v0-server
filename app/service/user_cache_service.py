@@ -41,6 +41,19 @@ USER_CACHE_KEY_VERSION = "v2"
 PRELOAD_CHUNK_SIZE = 25
 PRELOAD_CONCURRENCY = 4
 
+# Extend an index key's expiry to at least the given TTL without ever shortening
+# it. Older payloads may still be readable beyond a reduced cache expiration
+# setting, so the index must outlive every member it tracks. A missing TTL
+# (persistent key, -1) is assigned the requested TTL as well.
+_EXTEND_TTL_SCRIPT = """
+local current = redis.call('TTL', KEYS[1])
+local desired = tonumber(ARGV[1])
+if current < 0 or current < desired then
+    return redis.call('EXPIRE', KEYS[1], desired)
+end
+return 0
+"""
+
 
 async def _invalidate_indexed_keys(redis: Redis, index_key: str, keys: Sequence[bytes | str]) -> int:
     """Remove index memberships and unlink the captured cache entries.
@@ -300,11 +313,14 @@ class UserCacheService:
             index_key = self._get_scores_index_key(user_id)
             now = time.time()
             index_ttl = max(expire_seconds, settings.user_scores_cache_expire_seconds) + 60
-            async with self.redis.pipeline(transaction=False) as pipe:
+            # A transaction keeps the payload and its index membership atomic:
+            # an invalidation cannot snapshot the index between SETEX and ZADD
+            # and miss an entry that is still readable.
+            async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.setex(cache_key, expire_seconds, cached_data)
                 pipe.zadd(index_key, {cache_key: now + expire_seconds})
                 pipe.zremrangebyscore(index_key, "-inf", now)
-                pipe.expire(index_key, index_ttl)
+                pipe.eval(_EXTEND_TTL_SCRIPT, 1, index_key, index_ttl)
                 await pipe.execute()
             logger.debug(f"Cached user {user_id} scores ({score_type}) for {expire_seconds}s")
         except Exception as e:
@@ -350,11 +366,12 @@ class UserCacheService:
             index_key = self._get_beatmapsets_index_key(user_id)
             now = time.time()
             index_ttl = max(expire_seconds, settings.user_beatmapsets_cache_expire_seconds) + 60
-            async with self.redis.pipeline(transaction=False) as pipe:
+            # Same atomic payload + membership write as the scores cache.
+            async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.setex(cache_key, expire_seconds, cached_data)
                 pipe.zadd(index_key, {cache_key: now + expire_seconds})
                 pipe.zremrangebyscore(index_key, "-inf", now)
-                pipe.expire(index_key, index_ttl)
+                pipe.eval(_EXTEND_TTL_SCRIPT, 1, index_key, index_ttl)
                 await pipe.execute()
             logger.debug(f"Cached user {user_id} beatmapsets ({beatmapset_type}) for {expire_seconds}s")
         except Exception as e:
@@ -504,10 +521,37 @@ class UserCacheService:
                                     continue
                                 try:
                                     ranks = rank_maps.get(user.playmode)
+                                    if ranks is None:
+                                        # Rank maps are built before the chunks
+                                        # load; if one mode failed, let the
+                                        # per-user getters compute ranks.
+                                        global_ranks = country_ranks = None
+                                    else:
+                                        # A user who was unranked when the map
+                                        # was built but gained PP before this
+                                        # chunk loaded is missing from it.
+                                        # Passing the maps would suppress the
+                                        # getters' fallback and cache a null
+                                        # rank, so pass None for that entry.
+                                        statistic = next(
+                                            (s for s in user.statistics if s.mode == user.playmode),
+                                            None,
+                                        )
+                                        rank_eligible = (
+                                            statistic is not None and statistic.pp > 0 and statistic.is_ranked
+                                        )
+                                        global_missing = user.id not in ranks.global_ranks
+                                        country_missing = user.id not in ranks.country_ranks
+                                        global_ranks = (
+                                            None if (global_missing and rank_eligible) else ranks.global_ranks
+                                        )
+                                        country_ranks = (
+                                            None if (country_missing and rank_eligible) else ranks.country_ranks
+                                        )
                                     await self._cache_single_user(
                                         user,
-                                        global_ranks=ranks.global_ranks if ranks else None,
-                                        country_ranks=ranks.country_ranks if ranks else None,
+                                        global_ranks=global_ranks,
+                                        country_ranks=country_ranks,
                                     )
                                     cached += 1
                                 except Exception as e:

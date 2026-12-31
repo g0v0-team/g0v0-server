@@ -82,7 +82,7 @@ class RankingCacheService:
         """Generate country ranking statistics cache key."""
         return f"country_ranking:stats:{ruleset}"
 
-    async def _get_team_version(self, ruleset: GameMode) -> str:
+    async def get_team_version(self, ruleset: GameMode) -> str:
         """Return the current team ranking cache generation for a ruleset."""
         version = await self.redis.get(f"{TEAM_RANKING_VERSION_PREFIX}:{ruleset}")
         if isinstance(version, bytes):
@@ -225,10 +225,21 @@ class RankingCacheService:
         ruleset: GameMode,
         sort: Literal["performance", "score"] = "performance",
         page: int = 1,
+        *,
+        version: str | None = None,
     ) -> list[dict] | None:
-        """Get cached team ranking data."""
+        """Get cached team ranking data for a cache generation.
+
+        When ``version`` is omitted the current generation is looked up. Callers
+        that also write the entry should capture it once before reading data
+        and pass it here and to the writer, so a mutation that bumps the
+        generation mid-request cannot make the stale result land under the new
+        generation key.
+        """
         try:
-            cache_key = self._get_team_cache_key(ruleset, sort, page, await self._get_team_version(ruleset))
+            if version is None:
+                version = await self.get_team_version(ruleset)
+            cache_key = self._get_team_cache_key(ruleset, sort, page, version)
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -245,10 +256,14 @@ class RankingCacheService:
         ranking_data: list[dict],
         page: int = 1,
         ttl: int | None = None,
+        *,
+        version: str | None = None,
     ) -> None:
-        """Cache team ranking data."""
+        """Cache team ranking data for a cache generation."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, sort, page, await self._get_team_version(ruleset))
+            if version is None:
+                version = await self.get_team_version(ruleset)
+            cache_key = self._get_team_cache_key(ruleset, sort, page, version)
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
@@ -260,10 +275,14 @@ class RankingCacheService:
         self,
         ruleset: GameMode,
         sort: Literal["performance", "score"] = "performance",
+        *,
+        version: str | None = None,
     ) -> dict | None:
-        """Get cached team ranking statistics."""
+        """Get cached team ranking statistics for a cache generation."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset, sort, await self._get_team_version(ruleset))
+            if version is None:
+                version = await self.get_team_version(ruleset)
+            cache_key = self._get_team_stats_cache_key(ruleset, sort, version)
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -279,10 +298,14 @@ class RankingCacheService:
         sort: Literal["performance", "score"],
         stats: dict,
         ttl: int | None = None,
+        *,
+        version: str | None = None,
     ) -> None:
-        """Cache team ranking statistics."""
+        """Cache team ranking statistics for a cache generation."""
         try:
-            cache_key = self._get_team_stats_cache_key(ruleset, sort, await self._get_team_version(ruleset))
+            if version is None:
+                version = await self.get_team_version(ruleset)
+            cache_key = self._get_team_stats_cache_key(ruleset, sort, version)
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60 * 6
             await self.redis.set(cache_key, safe_json_dumps(stats), ex=ttl)

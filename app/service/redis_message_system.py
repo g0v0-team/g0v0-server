@@ -17,6 +17,17 @@ from app.dependencies.database import get_redis_message, with_db
 from app.helpers import bg_tasks, safe_json_dumps
 from app.log import logger
 
+# Atomically delete a channel message key only if it is still not a sorted set.
+# A plain TYPE + UNLINK pair (or a delete based on an earlier scan result) can
+# race with ``_store_to_redis`` repairing the key and appending a message.
+_UNLINK_IF_NOT_ZSET_SCRIPT = """
+local key_type = redis.call('TYPE', KEYS[1])['ok']
+if key_type ~= 'zset' then
+    return redis.call('UNLINK', KEYS[1])
+end
+return 0
+"""
+
 
 class RedisMessageSystem:
     """Redis messaging system.
@@ -380,7 +391,9 @@ class RedisMessageSystem:
         Writes already self-heal on access (see ``_store_to_redis``), so this
         sweep only runs at startup. Keys are streamed with SCAN and their types
         are checked in pipelined batches instead of paying one TYPE round trip
-        per channel.
+        per channel. Deletion re-checks the type atomically in a Lua script so
+        a key repaired by a concurrent write between the scan and the delete is
+        preserved.
         """
         try:
             wrong_type_keys: list[bytes] = []
@@ -411,11 +424,14 @@ class RedisMessageSystem:
 
             async with self.redis.pipeline(transaction=False) as pipe:
                 for key in wrong_type_keys:
-                    pipe.unlink(key)
+                    pipe.eval(_UNLINK_IF_NOT_ZSET_SCRIPT, 1, key)
                 fixed_count = sum(await pipe.execute())
 
             if fixed_count != len(wrong_type_keys):
-                logger.warning(f"Redis keys cleanup removed {fixed_count} of {len(wrong_type_keys)} wrong-typed keys")
+                logger.info(
+                    f"Redis keys cleanup removed {fixed_count} wrong-typed keys "
+                    f"({len(wrong_type_keys) - fixed_count} repaired or gone meanwhile)"
+                )
             else:
                 logger.info(f"Redis keys cleanup completed, fixed {fixed_count} keys")
 
