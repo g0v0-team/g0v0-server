@@ -67,7 +67,7 @@ from .user import User, UserDict, UserModel
 
 from pydantic import BaseModel, field_serializer, field_validator
 from redis.asyncio import Redis
-from sqlalchemy import Boolean, Column, DateTime, Index, Integer, TextClause, exists
+from sqlalchemy import Boolean, Column, DateTime, Index, Integer, and_, exists
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped, aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -427,6 +427,7 @@ class Score(ScoreModel, table=True):
         Index("idx_score_user_mode_pinned", "user_id", "gamemode", "pinned_order", "id"),
         Index("idx_score_user_mode_pp", "user_id", "gamemode", "pp", "id"),
         Index("idx_score_user_mode_date", "user_id", "gamemode", "ended_at", "id"),
+        Index("idx_score_mod_acronym", text("(CAST(JSON_EXTRACT(mods, '$[*].acronym') AS CHAR(16) ARRAY))")),
     )
 
     # ScoreStatistics
@@ -484,6 +485,18 @@ class Score(ScoreModel, table=True):
             "cascade": "all, delete-orphan",
         },
     )
+
+    @classmethod
+    def has_mods_query(cls, mods: list[str], *, use_including_mode: bool = False) -> ColumnElement[bool]:
+        """Match mod acronyms regardless of order or settings."""
+        if not mods:
+            return true() if use_including_mode else func.json_length(cls.mods) == 0
+        acronyms = func.json_extract(cls.mods, "$[*].acronym")
+        requested = json.dumps(mods)
+        contains = func.json_contains(acronyms, requested)
+        if use_including_mode:
+            return contains
+        return and_(contains, func.json_contains(requested, acronyms))
 
     @property
     def is_perfect_combo(self) -> bool:
@@ -649,8 +662,8 @@ async def _score_where(
     mode: GameMode,
     mods: list[str] | None = None,
     user: User | None = None,
-) -> list[ColumnElement[bool] | TextClause] | None:
-    wheres: list[ColumnElement[bool] | TextClause] = [
+) -> list[ColumnElement[bool]] | None:
+    wheres: list[ColumnElement[bool]] = [
         col(TotalScoreBestScore.beatmap_id) == beatmap,
         col(TotalScoreBestScore.gamemode) == mode,
         ~User.is_restricted_query(col(TotalScoreBestScore.user_id)),
@@ -683,12 +696,7 @@ async def _score_where(
             )
     if mods:
         if user and user.is_supporter:
-            wheres.append(
-                text(
-                    "JSON_CONTAINS(total_score_best_scores.mods, :w)"
-                    " AND JSON_CONTAINS(:w, total_score_best_scores.mods)"
-                ).params(w=json.dumps(mods))
-            )
+            wheres.append(col(TotalScoreBestScore.score).has(Score.has_mods_query(mods)))
         else:
             return None
     return wheres
@@ -760,12 +768,7 @@ async def get_leaderboard(
             .limit(1)
         )
         if mods:
-            self_query = self_query.where(
-                text(
-                    "JSON_CONTAINS(total_score_best_scores.mods, :w)"
-                    " AND JSON_CONTAINS(:w, total_score_best_scores.mods)"
-                )
-            ).params(w=json.dumps(mods))
+            self_query = self_query.where(col(TotalScoreBestScore.score).has(Score.has_mods_query(mods)))
         user_bs = (await session.exec(self_query)).first()
         if user_bs:
             user_score = user_bs.score
@@ -918,10 +921,7 @@ async def get_user_best_score_with_mod_in_beatmap(
                 TotalScoreBestScore.gamemode == mode if mode is not None else True,
                 TotalScoreBestScore.beatmap_id == beatmap,
                 TotalScoreBestScore.user_id == user,
-                text(
-                    "JSON_CONTAINS(total_score_best_scores.mods, :w)"
-                    " AND JSON_CONTAINS(:w, total_score_best_scores.mods)"
-                ).params(w=json.dumps(mod)),
+                col(TotalScoreBestScore.score).has(Score.has_mods_query(mod)),
             )
             .order_by(col(TotalScoreBestScore.total_score).desc())
         )
