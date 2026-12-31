@@ -320,6 +320,16 @@ class LeaderboardType(Enum):
     TEAM = "team"
 
 
+class ScoreVersion(StrEnum):
+    SV1 = "SV1"
+    SV2 = "SV2"
+
+    @classmethod
+    def from_mods(cls, mods: list[str]) -> "ScoreVersion | None":
+        """Return the scoring version marked by the mods, or None for standard scoring."""
+        return next((version for version in cls if version in mods), None)
+
+
 ScoreStatistics = dict[HitResult, int]
 
 

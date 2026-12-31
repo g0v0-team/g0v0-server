@@ -14,7 +14,7 @@ from app.dependencies.database import Database
 from app.helpers import utcnow
 from app.models.error import ErrorType, RequestError
 from app.models.mods import int_to_mods, mod_to_save, mods_to_int
-from app.models.score import GameMode, LeaderboardType
+from app.models.score import GameMode, LeaderboardType, ScoreVersion
 
 from .router import AllStrModel, router
 
@@ -222,6 +222,7 @@ async def get_scores(
     limit: Annotated[int, Query(ge=1, le=100, description="Number of scores to return")] = 10,
     mods: Annotated[int | None, Query(description="Score mods (bitmask)")] = None,
     use_including_mode: Annotated[bool, Query(description="Allow additional mods")] = False,
+    score_version: Annotated[ScoreVersion | None, Query(description="Select the SV1 or SV2 leaderboard")] = None,
 ):
     """Retrieve scores for a specific beatmap.
 
@@ -236,6 +237,7 @@ async def get_scores(
         limit: Maximum number of scores to return (1-100).
         mods: Filter by specific mods.
         use_including_mode: Include scores with additional mods.
+        score_version: Override the scoring version inferred from the mod bitmask.
 
     Returns:
         List of V1Score objects for the beatmap.
@@ -253,14 +255,14 @@ async def get_scores(
                     .where(
                         Score.gamemode == mode,
                         Score.beatmap_id == beatmap_id,
+                        col(Score.passed).is_(True),
                         Score.user_id == user if type == "id" or user.isdigit() else col(Score.user).has(username=user),
-                        Score.has_mods_query(acronyms, use_including_mode=use_including_mode)
-                        if acronyms is not None
-                        else True,
+                        Score.leaderboard_mods_query(acronyms, use_including_mode, score_version),
                         ~User.is_restricted_query(col(Score.user_id)),
                     )
                     .options(joinedload(Score.beatmap), joinedload(Score.user))
-                    .order_by(col(Score.classic_total_score).desc())
+                    .order_by(col(Score.total_score).desc(), col(Score.id))
+                    .limit(limit)
                 )
             ).all()
         else:
@@ -272,6 +274,7 @@ async def get_scores(
                 mods=acronyms,
                 limit=limit,
                 use_including_mode=use_including_mode,
+                score_version=score_version,
             )
         return [await V1Score.from_db(score) for score in scores]
     except KeyError:

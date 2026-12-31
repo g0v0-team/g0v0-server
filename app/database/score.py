@@ -41,6 +41,7 @@ from app.models.score import (
     Rank,
     ScoreData,
     ScoreStatistics,
+    ScoreVersion,
     SoloScoreSubmissionInfo,
 )
 from app.models.scoring_mode import ScoringMode
@@ -66,7 +67,7 @@ from .user import User, UserDict, UserModel
 
 from pydantic import BaseModel, field_serializer, field_validator
 from redis.asyncio import Redis
-from sqlalchemy import Boolean, Column, DateTime, Index, Integer, and_, exists
+from sqlalchemy import Boolean, Column, DateTime, Index, Integer, and_, case, exists
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped, aliased, selectinload
 from sqlalchemy.sql.elements import ColumnElement
@@ -275,6 +276,7 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
             score.id,
             mode=score.gamemode,
             user=score.user,
+            score_version=score.score_version,
         )
 
     @ondemand
@@ -321,6 +323,7 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
                 score.gamemode,
                 score.user,
                 type=LeaderboardType.COUNTRY,
+                score_version=score.score_version,
             )
             or None
         )
@@ -338,6 +341,7 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
                 score.id,
                 mode=score.gamemode,
                 user=score.user,
+                score_version=score.score_version,
             )
             or None
         )
@@ -488,7 +492,16 @@ class Score(ScoreModel, table=True):
 
     @classmethod
     def has_mods_query(cls, mods: list[str], *, use_including_mode: bool = False) -> ColumnElement[bool]:
-        """Match mod acronyms regardless of order or settings."""
+        """Build a SQL predicate matching mod acronyms regardless of order or settings.
+
+        Args:
+            mods: Required acronyms. An empty list matches unmodded scores in exact mode.
+            use_including_mode: Allow additional acronyms. An empty list then matches every score.
+
+        Returns:
+            A WHERE condition on scores.mods that requires all requested acronyms and,
+            by default, excludes scores with any other acronyms.
+        """
         if not mods:
             return true() if use_including_mode else func.json_length(cls.mods) == 0
         acronyms = func.json_extract(cls.mods, "$[*].acronym")
@@ -497,6 +510,42 @@ class Score(ScoreModel, table=True):
         if use_including_mode:
             return contains
         return and_(contains, func.json_contains(requested, acronyms))
+
+    @property
+    def score_version(self) -> ScoreVersion | None:
+        return ScoreVersion.from_mods(mod_to_save(self.mods))
+
+    @classmethod
+    def score_version_query(cls):
+        return case(
+            *((cls.has_mods_query([version], use_including_mode=True), version.value) for version in ScoreVersion),
+            else_="",
+        )
+
+    @classmethod
+    def leaderboard_mods_query(
+        cls,
+        mods: list[str] | None,
+        use_including_mode: bool,
+        score_version: ScoreVersion | None,
+        legacy_only: bool | None = None,
+    ) -> ColumnElement[bool]:
+        """Select a version's entire board or filter its scores by additional acronyms."""
+        if score_version is None:
+            score_version = ScoreVersion.SV1 if legacy_only else ScoreVersion.from_mods(mods or [])
+        if score_version:
+            # A version marker selects a board. Only the remaining mods filter that board.
+            if mods:
+                mods = [mod for mod in mods if mod not in ScoreVersion] or None
+            return cls.has_mods_query(
+                [score_version, *(mods or [])], use_including_mode=mods is None or use_including_mode
+            )
+        if mods is None:
+            return cls.score_version_query() == ""
+        matches = cls.has_mods_query(mods, use_including_mode=use_including_mode)
+        if use_including_mode:
+            return and_(matches, cls.score_version_query() == "")
+        return matches
 
     @property
     def is_perfect_combo(self) -> bool:
@@ -663,6 +712,8 @@ async def _ranked_scores(
     mods: list[str] | None = None,
     user: User | None = None,
     use_including_mode: bool = False,
+    score_version: ScoreVersion | None = None,
+    legacy_only: bool | None = None,
 ) -> Subquery | None:
     """Rank each player's best matching score, breaking ties by the earliest score ID."""
     mode = mode.to_special_mode(mods or [])
@@ -670,6 +721,9 @@ async def _ranked_scores(
         col(TotalScoreBestScore.beatmap_id) == beatmap,
         col(TotalScoreBestScore.gamemode) == mode,
         ~User.is_restricted_query(col(TotalScoreBestScore.user_id)),
+        col(TotalScoreBestScore.score).has(
+            Score.leaderboard_mods_query(mods, use_including_mode, score_version, legacy_only)
+        ),
     ]
 
     if type == LeaderboardType.FRIENDS:
@@ -686,16 +740,14 @@ async def _ranked_scores(
             wheres.append(col(TotalScoreBestScore.user).has(col(User.country_code) == user.country_code))
         else:
             return None
-    elif type == LeaderboardType.TEAM and user:
-        team_membership = await user.awaitable_attrs.team_membership
-        if team_membership:
-            team_id = team_membership.team_id
-            wheres.append(
-                col(TotalScoreBestScore.user).has(col(User.team_membership).has(TeamMember.team_id == team_id))
-            )
-    if mods is not None:
+    elif type == LeaderboardType.TEAM:
+        team_membership = await user.awaitable_attrs.team_membership if user else None
+        if not team_membership:
+            return None
         wheres.append(
-            col(TotalScoreBestScore.score).has(Score.has_mods_query(mods, use_including_mode=use_including_mode))
+            col(TotalScoreBestScore.user_id).in_(
+                select(TeamMember.user_id).where(TeamMember.team_id == team_membership.team_id)
+            )
         )
 
     personal_rank = func.row_number().over(
@@ -733,9 +785,29 @@ async def get_leaderboard(
     user: User | None = None,
     limit: int = 50,
     use_including_mode: bool = False,
+    score_version: ScoreVersion | None = None,
+    legacy_only: bool | None = None,
 ) -> tuple[list[Score], Score | None, int, int]:
-    """Return the top scores, the current user's score and position, and the number of players."""
-    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    """Get a beatmap leaderboard with one best matching score per player.
+
+    Args:
+        session: Database session used for the query.
+        beatmap: Beatmap ID.
+        mode: Game mode, adjusted for Relax or Autopilot when enabled.
+        type: Global, friends, country, or team leaderboard.
+        mods: Mod acronyms. SV1 and SV2 select a board when no higher-priority option applies.
+        user: Current player, also used to determine the friends, country, or team scope.
+        limit: Maximum number of scores in the top list.
+        use_including_mode: Allow additional mods within the selected board.
+        score_version: Explicit scoring version, overriding legacy_only and version mods.
+        legacy_only: Select SV1 when true and score_version is omitted.
+
+    Returns:
+        The top scores, the current player's best matching score and one-based position,
+        and the number of distinct players before applying the limit. The personal result
+        is returned even outside the top list, or as None and zero if the player is absent.
+    """
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode, score_version, legacy_only)
     if ranked is None:
         return [], None, 0, 0
 
@@ -753,7 +825,8 @@ async def get_leaderboard(
     user_score = None
     user_position = count = 0
     for score, position, count in await session.exec(query):
-        scores.append(score)
+        if position <= limit:
+            scores.append(score)
         if user and score.user_id == user.id:
             user_score = score
             user_position = position
@@ -768,9 +841,26 @@ async def get_score_position_by_user(
     type: LeaderboardType = LeaderboardType.GLOBAL,
     mods: list[str] | None = None,
     use_including_mode: bool = False,
+    score_version: ScoreVersion | None = None,
+    legacy_only: bool | None = None,
 ) -> int:
-    """Return the position of a user's best matching score, or zero if it is not on the leaderboard."""
-    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    """Get a player's position on the filtered beatmap leaderboard.
+
+    Args:
+        session: Database session used for the query.
+        beatmap: Beatmap ID.
+        user: Player to locate and the reference for friends, country, or team scope.
+        mode: Game mode.
+        type: Global, friends, country, or team leaderboard.
+        mods: Mod acronyms, optionally including an SV1 or SV2 version marker.
+        use_including_mode: Allow additional mods within the selected board.
+        score_version: Explicit scoring version, overriding legacy_only and version mods.
+        legacy_only: Select SV1 when true and score_version is omitted.
+
+    Returns:
+        The one-based position of the player's best matching score, or zero if absent.
+    """
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode, score_version, legacy_only)
     if ranked is None:
         return 0
     stmt = select(ranked.c.position).where(ranked.c.user_id == user.id)
@@ -786,9 +876,28 @@ async def get_score_position_by_id(
     type: LeaderboardType = LeaderboardType.GLOBAL,
     mods: list[str] | None = None,
     use_including_mode: bool = False,
+    score_version: ScoreVersion | None = None,
+    legacy_only: bool | None = None,
 ) -> int:
-    """Return the position of a score, or zero if it is not on the leaderboard."""
-    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    """Get a score's position on the filtered beatmap leaderboard.
+
+    Args:
+        session: Database session used for the query.
+        beatmap: Beatmap ID.
+        score_id: ID of the score to locate.
+        mode: Game mode.
+        user: Current player used to determine the friends, country, or team scope.
+        type: Global, friends, country, or team leaderboard.
+        mods: Mod acronyms, optionally including an SV1 or SV2 version marker.
+        use_including_mode: Allow additional mods within the selected board.
+        score_version: Explicit scoring version, overriding legacy_only and version mods.
+        legacy_only: Select SV1 when true and score_version is omitted.
+
+    Returns:
+        The one-based position, or zero if the score is absent or another matching
+        score from the same player ranks higher. Ties favor the lower score ID.
+    """
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode, score_version, legacy_only)
     if ranked is None:
         return 0
     stmt = select(ranked.c.position).where(ranked.c.score_id == score_id)
@@ -858,6 +967,37 @@ async def get_user_best_score_with_mod_in_beatmap(
     ).first()
 
 
+def _user_first_scores(user_id: int, mode: GameMode):
+    other = aliased(TotalScoreBestScore)
+    other_score = aliased(Score)
+    higher = (
+        select(1)
+        .select_from(other)
+        .join(other_score, col(other_score.id) == other.score_id)
+        .where(
+            other.beatmap_id == TotalScoreBestScore.beatmap_id,
+            other.gamemode == TotalScoreBestScore.gamemode,
+            other_score.score_version_query() == Score.score_version_query(),
+            ~User.is_restricted_query(col(other.user_id)),
+            (col(other.total_score) > TotalScoreBestScore.total_score)
+            | (
+                (col(other.total_score) == TotalScoreBestScore.total_score)
+                & (col(other.score_id) < TotalScoreBestScore.score_id)
+            ),
+        )
+    )
+    return (
+        select(TotalScoreBestScore)
+        .join(Score, col(Score.id) == TotalScoreBestScore.score_id)
+        .where(
+            TotalScoreBestScore.user_id == user_id,
+            TotalScoreBestScore.gamemode == mode,
+            ~User.is_restricted_query(col(TotalScoreBestScore.user_id)),
+            ~exists(higher),
+        )
+    )
+
+
 async def get_user_first_scores(
     session: AsyncSession,
     user_id: int,
@@ -879,24 +1019,7 @@ async def get_user_first_scores(
     Returns:
         A list of the user's first scores for the specified mode, ordered by score ID in descending order.
     """  # noqa: E501
-    # Alias for the subquery table
-    s2 = aliased(TotalScoreBestScore)
-
-    query = select(TotalScoreBestScore).where(
-        TotalScoreBestScore.user_id == user_id,
-        TotalScoreBestScore.gamemode == mode,
-    )
-
-    # Subquery for NOT EXISTS
-    # Check if there is a score with same beatmap, same mode, but higher total_score
-    subq = select(1).where(
-        s2.beatmap_id == TotalScoreBestScore.beatmap_id,
-        s2.gamemode == TotalScoreBestScore.gamemode,
-        s2.total_score > TotalScoreBestScore.total_score,
-    )
-
-    query = query.where(~exists(subq))
-
+    query = _user_first_scores(user_id, mode)
     if cursor_id:
         query = query.where(TotalScoreBestScore.score_id < cursor_id)
 
@@ -917,20 +1040,8 @@ async def get_user_first_score_count(session: AsyncSession, user_id: int, mode: 
     Returns:
         The count of the user's first scores for the specified mode.
     """
-    s2 = aliased(TotalScoreBestScore)
-    query = select(func.count()).where(
-        TotalScoreBestScore.user_id == user_id,
-        TotalScoreBestScore.gamemode == mode,
-    )
-    subq = select(1).where(
-        s2.beatmap_id == TotalScoreBestScore.beatmap_id,
-        s2.gamemode == TotalScoreBestScore.gamemode,
-        s2.total_score > TotalScoreBestScore.total_score,
-    )
-    query = query.where(~exists(subq))
-
-    result = await session.exec(query)
-    return result.one()
+    query = select(func.count()).select_from(_user_first_scores(user_id, mode).subquery())
+    return (await session.exec(query)).one()
 
 
 async def get_user_best_pp_in_beatmap(
@@ -1207,14 +1318,10 @@ async def _process_score_pp(score: "Score", session: AsyncSession, redis: Redis,
 async def _process_score_events(score: "Score", session: AsyncSession):
     total_users = (await session.exec(select(func.count()).select_from(User))).one()
     rank_global = await get_score_position_by_id(
-        session,
-        score.beatmap_id,
-        score.id,
-        mode=score.gamemode,
-        user=score.user,
+        session, score.beatmap_id, score.id, mode=score.gamemode, user=score.user, score_version=score.score_version
     )
 
-    if rank_global == 0 or total_users == 0:
+    if not rank_global or total_users == 0:
         logger.debug(
             "Skipping event creation for score {score_id} | rank_global={rank_global} total_users={total_users}",
             score_id=score.id,
@@ -1258,25 +1365,29 @@ async def _process_score_events(score: "Score", session: AsyncSession):
             rank=rank_global,
         )
     if rank_global == 1:
-        displaced_score = (
+        # The previous leader may have beaten their own score, which is no longer in the best-score table.
+        displaced_user = (
             await session.exec(
-                select(TotalScoreBestScore)
+                select(User)
+                .join(Score, col(Score.user_id) == User.id)
                 .where(
-                    TotalScoreBestScore.beatmap_id == score.beatmap_id,
-                    TotalScoreBestScore.gamemode == score.gamemode,
+                    Score.beatmap_id == score.beatmap_id,
+                    Score.gamemode == score.gamemode,
+                    Score.id != score.id,
+                    col(Score.passed).is_(True),
+                    col(Score.processed).is_(True),
+                    Score.leaderboard_mods_query(None, False, score.score_version),
+                    ~User.is_restricted_query(col(Score.user_id)),
                 )
-                .order_by(col(TotalScoreBestScore.total_score).desc())
+                .order_by(col(Score.total_score).desc(), col(Score.id))
                 .limit(1)
-                .offset(1)
             )
         ).first()
-        if displaced_score and displaced_score.user_id != score.user_id:
-            username = (await session.exec(select(User.username).where(User.id == displaced_score.user_id))).one()
-
+        if displaced_user and displaced_user.id != score.user_id:
             rank_lost_event = Event(
                 created_at=utcnow(),
                 type=EventType.RANK_LOST,
-                user_id=displaced_score.user_id,
+                user_id=displaced_user.id,
             )
             rank_lost_event.event_payload = {
                 "mode": score.gamemode.readable(),
@@ -1288,14 +1399,14 @@ async def _process_score_events(score: "Score", session: AsyncSession):
                     "url": score.beatmap.url.replace("https://osu.ppy.sh/", settings.web_url),
                 },
                 "user": {
-                    "username": username,
-                    "url": settings.web_url + "users/" + str(displaced_score.user.id),
+                    "username": displaced_user.username,
+                    "url": settings.web_url + "users/" + str(displaced_user.id),
                 },
             }
             session.add(rank_lost_event)
             logger.info(
                 "Registered rank lost event | displaced_user={user_id} new_score_id={score_id}",
-                user_id=displaced_score.user_id,
+                user_id=displaced_user.id,
                 score_id=score.id,
             )
     logger.debug(
@@ -1389,9 +1500,8 @@ async def _process_statistics(
         statistics.level_current = calculate_score_to_level(statistics.total_score)
         statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
     if score.passed and has_leaderboard:
-        # Case 1: No existing best score record, add new record
-        # Case 2: Existing best score record but no record for this mod combination, add new record
-        if previous_score_best is None or previous_score_best_mod is None:
+        # Each mod combination keeps its own best, even when another version sets a higher score.
+        if previous_score_best_mod is None:
             session.add(
                 TotalScoreBestScore(
                     user_id=user.id,
@@ -1410,44 +1520,16 @@ async def _process_statistics(
                 mods=mod_for_save,
             )
 
-        # Case 3: Existing best score record and mod-specific record, and they are the same record,
-        # update if the new score is higher
-        elif previous_score_best.score_id == previous_score_best_mod.score_id and difference > 0:
-            previous_score_best.total_score = score.total_score
-            previous_score_best.rank = score.rank
-            previous_score_best.score_id = score.id
+        elif score.total_score > previous_score_best_mod.total_score:
+            previous_score_best_mod.total_score = score.total_score
+            previous_score_best_mod.rank = score.rank
+            previous_score_best_mod.score_id = score.id
             logger.info(
-                "Updated existing best score for user {user_id} | score_id={score_id} total={total}",
+                "Replaced mod-specific best for user {user_id} | mods={mods} score_id={score_id}",
                 user_id=user.id,
+                mods=mod_for_save,
                 score_id=score.id,
-                total=score.total_score,
             )
-
-        # Case 4: Existing best score record and mod-specific record, but they are not the same record
-        elif previous_score_best.score_id != previous_score_best_mod.score_id:
-            # Update global best record (if the new score is higher)
-            if difference > 0:
-                # The if below will always trigger.
-                # Set the high score to this score and delete itself to prevent duplicate score_id
-                logger.info(
-                    "Replacing global best score for user {user_id} | old_score_id={old_score_id}",
-                    user_id=user.id,
-                    old_score_id=previous_score_best.score_id,
-                )
-                await session.delete(previous_score_best)
-
-            # Update mod-specific best record (if the new score is higher)
-            mod_diff = score.total_score - previous_score_best_mod.total_score
-            if mod_diff > 0:
-                previous_score_best_mod.total_score = score.total_score
-                previous_score_best_mod.rank = score.rank
-                previous_score_best_mod.score_id = score.id
-                logger.info(
-                    "Replaced mod-specific best for user {user_id} | mods={mods} score_id={score_id}",
-                    user_id=user.id,
-                    mods=mod_for_save,
-                    score_id=score.id,
-                )
 
     playtime, is_valid = calculate_playtime(score, beatmap_length)
     if is_valid:
