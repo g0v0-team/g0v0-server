@@ -9,7 +9,6 @@ from datetime import datetime
 from functools import lru_cache
 import json
 import math
-import sys
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
 from app.calculating import (
@@ -69,8 +68,9 @@ from pydantic import BaseModel, field_serializer, field_validator
 from redis.asyncio import Redis
 from sqlalchemy import Boolean, Column, DateTime, Index, Integer, and_, exists
 from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import Mapped, aliased
+from sqlalchemy.orm import Mapped, aliased, selectinload
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import Subquery
 from sqlmodel import JSON, BigInteger, Field, ForeignKey, Relationship, SQLModel, col, func, select, text, true
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -656,13 +656,16 @@ async def get_best_id(session: AsyncSession, score_id: int) -> int | None:
     return result.one_or_none()
 
 
-async def _score_where(
+async def _ranked_scores(
     type: LeaderboardType,
     beatmap: int,
     mode: GameMode,
     mods: list[str] | None = None,
     user: User | None = None,
-) -> list[ColumnElement[bool]] | None:
+    use_including_mode: bool = False,
+) -> Subquery | None:
+    """Rank each player's best matching score, breaking ties by the earliest score ID."""
+    mode = mode.to_special_mode(mods or [])
     wheres: list[ColumnElement[bool]] = [
         col(TotalScoreBestScore.beatmap_id) == beatmap,
         col(TotalScoreBestScore.gamemode) == mode,
@@ -671,15 +674,11 @@ async def _score_where(
 
     if type == LeaderboardType.FRIENDS:
         if user and user.is_supporter:
-            subq = (
-                select(DBRelationship.target_id)
-                .where(
-                    DBRelationship.type == RelationshipType.FOLLOW,
-                    DBRelationship.user_id == user.id,
-                )
-                .subquery()
+            friends = select(DBRelationship.target_id).where(
+                DBRelationship.type == RelationshipType.FOLLOW,
+                DBRelationship.user_id == user.id,
             )
-            wheres.append(col(TotalScoreBestScore.user_id).in_(select(subq.c.target_id)))
+            wheres.append((col(TotalScoreBestScore.user_id) == user.id) | col(TotalScoreBestScore.user_id).in_(friends))
         else:
             return None
     elif type == LeaderboardType.COUNTRY:
@@ -694,12 +693,35 @@ async def _score_where(
             wheres.append(
                 col(TotalScoreBestScore.user).has(col(User.team_membership).has(TeamMember.team_id == team_id))
             )
-    if mods:
-        if user and user.is_supporter:
-            wheres.append(col(TotalScoreBestScore.score).has(Score.has_mods_query(mods)))
-        else:
-            return None
-    return wheres
+    if mods is not None:
+        wheres.append(
+            col(TotalScoreBestScore.score).has(Score.has_mods_query(mods, use_including_mode=use_including_mode))
+        )
+
+    personal_rank = func.row_number().over(
+        partition_by=col(TotalScoreBestScore.user_id),
+        order_by=(col(TotalScoreBestScore.total_score).desc(), col(TotalScoreBestScore.score_id)),
+    )
+    matches = (
+        select(
+            TotalScoreBestScore.score_id,
+            TotalScoreBestScore.user_id,
+            TotalScoreBestScore.total_score,
+            personal_rank.label("personal_rank"),
+        )
+        .where(*wheres)
+        .subquery()
+    )
+    return (
+        select(
+            matches.c.score_id,
+            matches.c.user_id,
+            func.row_number().over(order_by=(matches.c.total_score.desc(), matches.c.score_id)).label("position"),
+            func.count().over().label("score_count"),
+        )
+        .where(matches.c.personal_rank == 1)
+        .subquery()
+    )
 
 
 async def get_leaderboard(
@@ -710,71 +732,32 @@ async def get_leaderboard(
     mods: list[str] | None = None,
     user: User | None = None,
     limit: int = 50,
-) -> tuple[list[Score], Score | None, int]:
-    """Get the leaderboard scores for a specific beatmap, mode, and leaderboard type.
+    use_including_mode: bool = False,
+) -> tuple[list[Score], Score | None, int, int]:
+    """Return the top scores, the current user's score and position, and the number of players."""
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    if ranked is None:
+        return [], None, 0, 0
 
-    Args:
-        session: The database session to use for the query.
-        beatmap: The ID of the beatmap for which to retrieve the leaderboard.
-        mode: The game mode for which to retrieve the leaderboard.
-        type: The type of leaderboard to retrieve (global, friends, country, team).
-        mods: Optional list of mods to filter the leaderboard by.
-        user: The user for whom to retrieve the leaderboard (required for friends, country, and team leaderboards).
-        limit: The maximum number of scores to return.
-
-    Returns:
-        A tuple containing the list of scores on the leaderboard, the user's score if applicable, and the total count of scores.
-    """  # noqa: E501
-    mods = mods or []
-    mode = mode.to_special_mode(mods)
-
-    wheres = await _score_where(type, beatmap, mode, mods, user)
-    if wheres is None:
-        return [], None, 0
-    count = (await session.exec(select(func.count()).where(*wheres))).one()
-    scores: dict[int, Score] = {}
-    max_score = sys.maxsize
-    while limit > 0:
-        query = (
-            select(TotalScoreBestScore)
-            .where(*wheres, TotalScoreBestScore.total_score < max_score)
-            .limit(limit)
-            .order_by(col(TotalScoreBestScore.total_score).desc())
-        )
-        extra_need = 0
-        for s in await session.exec(query):
-            if s.user_id in scores:
-                extra_need += 1
-                count -= 1
-                if s.total_score > scores[s.user_id].total_score:
-                    scores[s.user_id] = s.score
-            else:
-                scores[s.user_id] = s.score
-            if max_score > s.total_score:
-                max_score = s.total_score
-        limit = extra_need
-
-    result_scores = sorted(scores.values(), key=lambda u: u.total_score, reverse=True)
-    user_score = None
+    visible = ranked.c.position <= limit
     if user:
-        self_query = (
-            select(TotalScoreBestScore)
-            .where(TotalScoreBestScore.user_id == user.id)
-            .where(
-                col(TotalScoreBestScore.beatmap_id) == beatmap,
-                col(TotalScoreBestScore.gamemode) == mode,
-            )
-            .order_by(col(TotalScoreBestScore.total_score).desc())
-            .limit(1)
-        )
-        if mods:
-            self_query = self_query.where(col(TotalScoreBestScore.score).has(Score.has_mods_query(mods)))
-        user_bs = (await session.exec(self_query)).first()
-        if user_bs:
-            user_score = user_bs.score
-        if user_score and user_score not in result_scores:
-            result_scores.append(user_score)
-    return result_scores, user_score, count
+        visible |= ranked.c.user_id == user.id
+    query = (
+        select(Score, ranked.c.position, ranked.c.score_count)
+        .join(ranked, ranked.c.score_id == Score.id)
+        .where(visible)
+        .options(selectinload(Score.beatmap))
+        .order_by(ranked.c.position)
+    )
+    scores = []
+    user_score = None
+    user_position = count = 0
+    for score, position, count in await session.exec(query):
+        scores.append(score)
+        if user and score.user_id == user.id:
+            user_score = score
+            user_position = position
+    return scores, user_score, user_position, count
 
 
 async def get_score_position_by_user(
@@ -784,40 +767,14 @@ async def get_score_position_by_user(
     mode: GameMode,
     type: LeaderboardType = LeaderboardType.GLOBAL,
     mods: list[str] | None = None,
+    use_including_mode: bool = False,
 ) -> int:
-    """
-    Get the position of a user's score on the leaderboard for a specific beatmap and mode.
-
-    Args:
-        session: The database session to use for the query.
-        beatmap: The ID of the beatmap for which to retrieve the leaderboard.
-        user: The user for whom to retrieve the leaderboard position.
-        mode: The game mode for which to retrieve the leaderboard position.
-        type: The type of leaderboard to retrieve (global, friends, country, team).
-        mods: Optional list of mods to filter the leaderboard by.
-
-    Returns:
-        The position of the user's score on the leaderboard, or 0 if not found.
-    """
-    wheres = await _score_where(type, beatmap, mode, mods, user=user)
-    if wheres is None:
+    """Return the position of a user's best matching score, or zero if it is not on the leaderboard."""
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    if ranked is None:
         return 0
-    rownum = (
-        func.row_number()
-        .over(
-            partition_by=(
-                col(TotalScoreBestScore.beatmap_id),
-                col(TotalScoreBestScore.gamemode),
-            ),
-            order_by=col(TotalScoreBestScore.total_score).desc(),
-        )
-        .label("row_number")
-    )
-    subq = select(TotalScoreBestScore, rownum).join(Beatmap).where(*wheres).subquery()
-    stmt = select(subq.c.row_number).where(subq.c.user_id == user.id)
-    result = await session.exec(stmt)
-    s = result.first()
-    return s or 0
+    stmt = select(ranked.c.position).where(ranked.c.user_id == user.id)
+    return (await session.exec(stmt)).one_or_none() or 0
 
 
 async def get_score_position_by_id(
@@ -828,41 +785,14 @@ async def get_score_position_by_id(
     user: User | None = None,
     type: LeaderboardType = LeaderboardType.GLOBAL,
     mods: list[str] | None = None,
+    use_including_mode: bool = False,
 ) -> int:
-    """
-    Get the position of a score on the leaderboard for a specific beatmap and mode.
-
-    Args:
-        session: The database session to use for the query.
-        beatmap: The ID of the beatmap for which to retrieve the leaderboard.
-        score_id: The ID of the score for which to retrieve the leaderboard position.
-        mode: The game mode for which to retrieve the leaderboard position.
-        type: The type of leaderboard to retrieve (global, friends, country, team).
-        mods: Optional list of mods to filter the leaderboard by.
-        user: The user for whom to retrieve the leaderboard (required for friends, country, and team leaderboards).
-
-    Returns:
-        The position of the score on the leaderboard, or 0 if not found.
-    """
-    wheres = await _score_where(type, beatmap, mode, mods, user=user)
-    if wheres is None:
+    """Return the position of a score, or zero if it is not on the leaderboard."""
+    ranked = await _ranked_scores(type, beatmap, mode, mods, user, use_including_mode)
+    if ranked is None:
         return 0
-    rownum = (
-        func.row_number()
-        .over(
-            partition_by=(
-                col(TotalScoreBestScore.beatmap_id),
-                col(TotalScoreBestScore.gamemode),
-            ),
-            order_by=col(TotalScoreBestScore.total_score).desc(),
-        )
-        .label("row_number")
-    )
-    subq = select(TotalScoreBestScore, rownum).join(Beatmap).where(*wheres).subquery()
-    stmt = select(subq.c.row_number).where(subq.c.score_id == score_id)
-    result = await session.exec(stmt)
-    s = result.one_or_none()
-    return s or 0
+    stmt = select(ranked.c.position).where(ranked.c.score_id == score_id)
+    return (await session.exec(stmt)).one_or_none() or 0
 
 
 async def get_user_best_score_in_beatmap(
