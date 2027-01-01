@@ -290,6 +290,10 @@ class Settings(BaseSettings):
         Field(default=["https://raw.githubusercontent.com/g0v0-team/g0v0-client-versions/main/version_list.json"]),
         "anticheat",
     ]
+    client_version_extra_hashes: Annotated[dict[str, str], Field(default_factory=dict), "anticheat"]
+    client_version_refresh_interval_minutes: Annotated[int, Field(default=10, ge=1), "anticheat"]
+    client_version_refresh_cooldown_seconds: Annotated[int, Field(default=60, ge=0), "anticheat"]
+    client_version_unknown_grace_seconds: Annotated[int, Field(default=0, ge=0), "anticheat"]
 
     # custom rulesets
     # Base URL of the release assets clients download ruleset files from.
