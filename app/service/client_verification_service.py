@@ -18,6 +18,7 @@ from httpx import AsyncClient
 HASHES_DIR = CONFIG_DIR / "client_versions.json"
 TEMP_HASHES_DIR = CONFIG_DIR / "client_versions.json.tmp"
 MAX_TRACKED_UNKNOWN_HASHES = 1024
+REQUEST_TIMEOUT_SECONDS = 5.0
 
 
 class ClientVerificationService:
@@ -25,8 +26,8 @@ class ClientVerificationService:
 
     Version lists are fetched from the configured URLs at startup and periodically,
     applied to memory immediately and persisted atomically to disk. An unknown hash
-    triggers a rate-limited on-demand refresh, so a newly published client build does
-    not have to wait for the next scheduled poll.
+    schedules a rate-limited background refresh, so a newly published client build
+    does not have to wait for the next scheduled poll and requests never block on it.
 
     Methods:
         init(): Load cached data and refresh from remote sources.
@@ -79,36 +80,16 @@ class ClientVerificationService:
         etags: dict[str, str] = {}
         any_success = False
         async with AsyncClient(follow_redirects=True) as client:
-            for url in settings.client_version_urls:
-                headers: dict[str, str] = {}
-                previous_etag = self._etags.get(url)
-                if previous_etag:
-                    headers["If-None-Match"] = previous_etag
-                try:
-                    resp = await client.get(url, timeout=10, headers=headers)
-                    if resp.status_code == 304:
-                        any_success = True
-                        if previous_etag:
-                            etags[url] = previous_etag
-                        data = previous.get(url)
-                        if data:
-                            fetched[url] = data
-                        continue
-                    resp.raise_for_status()
-                    data = resp.json()
-                    if not isinstance(data, list) or len(data) == 0:
-                        logger.warning(f"Client version list from {url} is empty or malformed")
-                        continue
-                    fetched[url] = data
-                    any_success = True
-                    etag = resp.headers.get("etag")
-                    if etag:
-                        etags[url] = etag
-                    logger.info(f"Fetched client version list from {url}, total {len(data)} lists")
-                except httpx.TimeoutException:
-                    logger.warning(f"Timeout when fetching client version list from {url}")
-                except Exception as e:
-                    logger.warning(f"Failed to fetch client version list from {url}: {e}")
+            results = await asyncio.gather(
+                *(self._fetch_source(client, url, previous) for url in settings.client_version_urls)
+            )
+        for url, (data, etag, success) in zip(settings.client_version_urls, results, strict=True):
+            if success:
+                any_success = True
+            if data:
+                fetched[url] = data
+            if etag:
+                etags[url] = etag
 
         merged: dict[str, list[VersionList]] = {}
         for url in settings.client_version_urls:
@@ -133,6 +114,34 @@ class ClientVerificationService:
         else:
             logger.warning(f"All client version sources failed; keeping {total_hashes} previously loaded client hashes")
         return any_success
+
+    async def _fetch_source(
+        self,
+        client: AsyncClient,
+        url: str,
+        previous: dict[str, list[VersionList]],
+    ) -> tuple[list[VersionList] | None, str | None, bool]:
+        headers: dict[str, str] = {}
+        previous_etag = self._etags.get(url)
+        if previous_etag:
+            headers["If-None-Match"] = previous_etag
+        try:
+            resp = await client.get(url, timeout=REQUEST_TIMEOUT_SECONDS, headers=headers)
+            if resp.status_code == 304:
+                return previous.get(url), previous_etag, True
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, list) or len(data) == 0:
+                logger.warning(f"Client version list from {url} is empty or malformed")
+                return None, None, False
+            logger.info(f"Fetched client version list from {url}, total {len(data)} lists")
+            return data, resp.headers.get("etag"), True
+        except httpx.TimeoutException:
+            logger.warning(f"Timeout when fetching client version list from {url}")
+            return None, None, False
+        except Exception as e:
+            logger.warning(f"Failed to fetch client version list from {url}: {e}")
+            return None, None, False
 
     async def _save_to_disk(self, lists: dict[str, list[VersionList]]) -> None:
         try:
@@ -193,8 +202,8 @@ class ClientVerificationService:
     async def validate_client_version(self, client_version: str) -> VersionCheckResult:
         """Validate a given client hash against the known versions.
 
-        Unknown hashes trigger a rate-limited refresh before being rejected, so a build
-        registered upstream becomes valid without waiting for the periodic poll.
+        Unknown hashes schedule a rate-limited background refresh instead of blocking
+        the request; once that refresh finishes, later requests accept the new build.
 
         Args:
             client_version (str): The client version hash to validate.
@@ -213,11 +222,7 @@ class ClientVerificationService:
         if extra_version is not None:
             return VersionCheckResult(is_valid=True, version=extra_version)
 
-        if await self._maybe_refresh_on_miss():
-            result = await self._lookup(client_version)
-            if result:
-                return result
-
+        self._trigger_refresh_on_miss()
         return self._handle_unknown(client_version)
 
     async def _lookup(self, client_hash: str) -> VersionCheckResult | None:
@@ -228,21 +233,18 @@ class ClientVerificationService:
         name, version, os_name = found
         return VersionCheckResult(is_valid=True, client_name=name, version=version, os=os_name)
 
-    async def _maybe_refresh_on_miss(self) -> bool:
+    def _trigger_refresh_on_miss(self) -> None:
         cooldown = settings.client_version_refresh_cooldown_seconds
         if cooldown <= 0:
-            return False
+            return
         if self._refresh_lock.locked():
-            # A refresh is already in flight; wait for it so the caller can re-check.
-            async with self._refresh_lock:
-                return True
+            return
         if time.monotonic() - self._last_refresh_attempt < cooldown:
-            return False
-        async with self._refresh_lock:
-            if time.monotonic() - self._last_refresh_attempt < cooldown:
-                return True
-            await self._refresh_locked()
-            return True
+            return
+        # Claim the cooldown slot before scheduling so a burst of unknown requests
+        # cannot queue multiple refreshes before the background task starts.
+        self._last_refresh_attempt = time.monotonic()
+        bg_tasks.add_task(self.refresh)
 
     def _handle_unknown(self, client_hash: str) -> VersionCheckResult:
         now = time.monotonic()
