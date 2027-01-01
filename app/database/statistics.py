@@ -15,6 +15,7 @@ from ._base import DatabaseModel, included, ondemand
 from .rank_history import RankHistory
 
 from pydantic import field_validator
+from sqlalchemy import and_
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Relationship, col, func, select
@@ -171,6 +172,21 @@ class UserStatistics(AsyncAttrs, UserStatisticsModel, table=True):
     user: Mapped["User"] = Relationship(back_populates="statistics")
 
 
+def ranking_filter(mode: GameMode, country: str | None = None):
+    """Use the same eligible players for rank positions, page contents and totals."""
+    from .user import User
+
+    eligible = and_(
+        col(UserStatistics.mode) == mode,
+        col(UserStatistics.pp) > 0,
+        col(UserStatistics.is_ranked).is_(True),
+        ~User.is_restricted_query(col(UserStatistics.user_id)),
+    )
+    if country:
+        return and_(eligible, col(UserStatistics.user).has(country_code=country.upper()))
+    return eligible
+
+
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:
     """Get the global or country rank for a user's statistics.
 
@@ -182,19 +198,10 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
     Returns:
         The rank, or None if unranked.
     """
-    from .user import User
-
     query = select(
         UserStatistics.user_id,
         func.row_number().over(order_by=col(UserStatistics.pp).desc()).label("rank"),
-    ).where(
-        UserStatistics.mode == statistics.mode,
-        UserStatistics.pp > 0,
-        col(UserStatistics.is_ranked).is_(True),
-    )
-
-    if country is not None:
-        query = query.join(User).where(User.country_code == country)
+    ).where(ranking_filter(statistics.mode, country))
 
     subq = query.subquery()
     result = await session.exec(select(subq.c.rank).where(subq.c.user_id == statistics.user_id))

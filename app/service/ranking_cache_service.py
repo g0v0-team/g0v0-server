@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING, Literal
 
 from app.config import settings
 from app.const import NEW_SCORE_FORMAT_VER
-from app.database.statistics import UserStatistics, UserStatisticsModel
+from app.database.statistics import UserStatistics, UserStatisticsModel, ranking_filter
 from app.helpers import replace_asset_urls, safe_json_dumps, scan_keys, utcnow
 from app.log import logger
 from app.models.score import GameMode
 
 from redis.asyncio import Redis
-from sqlmodel import col, select
+from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -319,11 +319,7 @@ class RankingCacheService:
             logger.info(f"Starting ranking cache refresh for {ruleset}:{type}")
 
             # Build query conditions
-            wheres = [
-                col(UserStatistics.mode) == ruleset,
-                col(UserStatistics.pp) > 0,
-                col(UserStatistics.is_ranked).is_(True),
-            ]
+            eligible = ranking_filter(ruleset, country)
             include = UserStatistics.RANKING_INCLUDES.copy()
 
             if type == "performance":
@@ -333,12 +329,11 @@ class RankingCacheService:
                 order_by = col(UserStatistics.ranked_score).desc()
 
             if country:
-                wheres.append(col(UserStatistics.user).has(country_code=country.upper()))
                 include.append("country_rank")
 
             # Get total user count for statistics
-            total_users_query = select(UserStatistics).where(*wheres)
-            total_users = len((await session.exec(total_users_query)).all())
+            total_users_query = select(func.count()).select_from(UserStatistics).where(eligible)
+            total_users = (await session.exec(total_users_query)).one()
 
             # Calculate statistics
             stats = {
@@ -357,7 +352,7 @@ class RankingCacheService:
             for page in range(1, max_pages + 1):
                 try:
                     statistics_list = await session.exec(
-                        select(UserStatistics).where(*wheres).order_by(order_by).limit(50).offset(50 * (page - 1))
+                        select(UserStatistics).where(eligible).order_by(order_by).limit(50).offset(50 * (page - 1))
                     )
 
                     statistics_data = statistics_list.all()
@@ -433,6 +428,7 @@ class RankingCacheService:
                             UserStatistics.pp > 0,
                             col(UserStatistics.user).has(country_code=country),
                             col(UserStatistics.user).has(is_active=True),
+                            ~User.is_restricted_query(col(UserStatistics.user_id)),
                         )
                     )
                 ).all()
@@ -503,7 +499,7 @@ class RankingCacheService:
 
         wheres = [
             Score.gamemode == ruleset,
-            col(Score.id).in_(select(BestScore.score_id).where(BestScore.gamemode == ruleset)),
+            col(Score.id).in_(BestScore.ranked_score_ids(ruleset)),
         ]
 
         if self._refreshing:
@@ -563,12 +559,10 @@ class RankingCacheService:
         # Get list of countries to cache (top 20 countries by active user count)
         from app.database import User
 
-        from sqlmodel import func
-
         countries_query = (
             await session.exec(
                 select(User.country_code, func.count().label("user_count"))
-                .where(col(User.is_active).is_(True))
+                .where(col(User.is_active).is_(True), ~User.is_restricted_query(col(User.id)))
                 .group_by(User.country_code)
                 .order_by(func.count().desc())
                 .limit(settings.ranking_cache_top_countries)

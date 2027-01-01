@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from app.config import settings
 from app.database import Team, TeamMember, User, UserStatistics
-from app.database.statistics import UserStatisticsModel
+from app.database.statistics import UserStatisticsModel, ranking_filter
 from app.dependencies.database import Database, get_redis
 from app.dependencies.user import get_optional_user
 from app.helpers import api_doc
@@ -450,11 +450,7 @@ async def get_user_ranking(
         }
 
     # Cache miss, query from database
-    wheres = [
-        col(UserStatistics.mode) == ruleset,
-        col(UserStatistics.pp) > 0,
-        col(UserStatistics.is_ranked),
-    ]
+    eligible = ranking_filter(ruleset, country)
     include = UserStatistics.RANKING_INCLUDES.copy()
     if sort == "performance":
         order_by = col(UserStatistics.pp).desc()
@@ -462,23 +458,15 @@ async def get_user_ranking(
     else:
         order_by = col(UserStatistics.ranked_score).desc()
     if country:
-        wheres.append(col(UserStatistics.user).has(country_code=country.upper()))
         include.append("country_rank")
 
     # Query total count
-    count_query = select(func.count()).select_from(UserStatistics).where(*wheres)
+    count_query = select(func.count()).select_from(UserStatistics).where(eligible)
     total_count_result = await session.exec(count_query)
     total_count = total_count_result.one()
 
     statistics_list = await session.exec(
-        select(UserStatistics)
-        .where(
-            *wheres,
-            ~User.is_restricted_query(col(UserStatistics.user_id)),
-        )
-        .order_by(order_by)
-        .limit(50)
-        .offset(50 * (page - 1))
+        select(UserStatistics).where(eligible).order_by(order_by).limit(50).offset(50 * (page - 1))
     )
 
     # Transform to response format
