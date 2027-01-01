@@ -293,6 +293,9 @@ class ErrorType(Enum):
     )
 
 
+RESERVED_ERROR_KEYS = frozenset({"error", "msg_key", "error_description"})
+
+
 @dataclass
 class RequestError(Exception):
     """
@@ -305,12 +308,18 @@ class RequestError(Exception):
         msg_key (str): The key of the error message for localization.
         status_code (int): The status code should be responded, defaults to 422 to match osu!api's behavior.
         message (str): The fallback message for clients without localization support.
+        details (dict[str, Any]): Extra fields merged into the response body.
+        oauth_error_code (str | None): OAuth 2 machine-readable error code. When set the response keeps the
+            OAuth body format: `error` carries the code and `error_description` the readable message.
 
     Args:
         error_type (ErrorType): The error type to initialize from.
-        details (Any | None): Details to include in the response.
-        status_code (int): Overrides the default one given by the error type.
+        details (dict[str, Any] | None): Details to include in the response.
+        status_code (int | None): Overrides the default one given by the error type.
         headers (dict[str, str] | None): Will be attached to the response header.
+        message (str | None): Verbatim client-facing message overriding the ErrorType fallback.
+            Use this instead of putting an `error` key into `details`.
+        oauth_error_code (str | None): OAuth 2 error code for OAuth endpoints.
     """
 
     status_code: int
@@ -318,15 +327,19 @@ class RequestError(Exception):
     message: str
     details: dict[str, Any]
     headers: dict[str, str] | None = None
+    oauth_error_code: str | None = None
+    _message_override: bool = False
 
     @property
     def formatted_message(self) -> str:
+        if self._message_override:
+            return self.message
         try:
             return self.message.format(**self.details)
         # The argument list doesn't exist
         except KeyError:
             return self.message
-        except IndexError as e:
+        except (IndexError, ValueError) as e:
             logger.error(f"Error while formatting error message: {e}")
             return self.message
 
@@ -337,18 +350,44 @@ class RequestError(Exception):
         *,
         status_code: int | None = None,
         headers: dict[str, str] | None = None,
+        message: str | None = None,
+        oauth_error_code: str | None = None,
     ):
         value: ErrorEntry = error_type.value
         self.status_code = status_code if status_code is not None else value.status_code
         self.msg_key = value.message
-        self.message = value.fallback
+        self.message = message or value.fallback
+        self._message_override = bool(message)
         self.headers = headers
+        self.oauth_error_code = oauth_error_code
 
         # Optional details
         self.details = details or {}
+        reserved = RESERVED_ERROR_KEYS.intersection(self.details)
+        if reserved:
+            raise ValueError(f"RequestError details must not contain reserved keys: {sorted(reserved)}")
 
     def __repr__(self):
         return f"<RequestError '{self.msg_key}', code={self.status_code}>"
+
+
+def build_error_payload(error: RequestError) -> dict[str, Any]:
+    """Serialize a RequestError into the JSON body shared by all HTTP error handlers."""
+    content: dict[str, Any] = {
+        "error": error.formatted_message,
+        "msg_key": error.msg_key,
+    }
+
+    if error.oauth_error_code is not None:
+        content["error"] = error.oauth_error_code
+        content["error_description"] = error.formatted_message
+
+    for key, value in error.details.items():
+        if key in RESERVED_ERROR_KEYS:
+            continue
+        content[key] = value
+
+    return content
 
 
 class FieldMissingError(RequestError):
