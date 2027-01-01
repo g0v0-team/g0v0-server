@@ -16,7 +16,7 @@ from ._base import DatabaseModel, included, ondemand
 from .rank_history import RankHistory
 
 from pydantic import field_validator
-from sqlalchemy import ColumnElement, and_
+from sqlalchemy import and_
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Relationship, col, func, select
@@ -207,11 +207,6 @@ def ranking_filter(mode: GameMode, country: str | None = None):
     if country:
         return and_(eligible, col(UserStatistics.user).has(country_code=country.upper()))
     return eligible
-
-
-def history_rank_wheres(ruleset: GameMode) -> list[ColumnElement[bool]]:
-    """Compatibility wrapper for the shared ranking filter."""
-    return [ranking_filter(ruleset)]
 
 
 def pp_rank_order() -> tuple[Any, ...]:

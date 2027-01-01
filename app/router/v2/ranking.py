@@ -12,6 +12,7 @@ from app.database.statistics import UserStatisticsModel
 from app.dependencies.database import Database, get_redis
 from app.dependencies.user import get_optional_user
 from app.helpers import api_doc
+from app.log import log
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
 from app.service.ranking_service import fetch_country_ranking, fetch_ranking_page
@@ -21,6 +22,8 @@ from .router import router
 from fastapi import BackgroundTasks, Path, Query, Security
 from pydantic import BaseModel, Field
 from sqlmodel import col, select
+
+logger = log("Ranking")
 
 
 class TeamStatistics(BaseModel):
@@ -132,18 +135,27 @@ async def get_team_ranking(
     # Capture the generation before reading anything: if a team mutation bumps
     # it while this request is running, the stale page is still written under
     # the generation it was read with instead of the new one.
-    team_version = await cache_service.get_team_version(ruleset)
+    team_version: str | None
+    try:
+        team_version = await cache_service.get_team_version(ruleset)
+    except Exception as e:
+        # Redis is unavailable: fall back to the database without touching the
+        # cache. Do not read a generation after the query either, since a
+        # concurrent team mutation could make the stale page land under it.
+        logger.warning(f"Failed to read team ranking cache generation: {e}")
+        team_version = None
 
     # Try to get data from cache (team rankings)
-    cached_data = await cache_service.get_cached_team_ranking(ruleset, sort, page, version=team_version)
-    cached_stats = await cache_service.get_cached_team_stats(ruleset, sort, version=team_version)
+    if team_version is not None:
+        cached_data = await cache_service.get_cached_team_ranking(ruleset, sort, page, version=team_version)
+        cached_stats = await cache_service.get_cached_team_stats(ruleset, sort, version=team_version)
 
-    if cached_data and cached_stats:
-        # Return data from cache
-        return TeamResponse(
-            ranking=[TeamStatistics.model_validate(item) for item in cached_data],
-            total=cached_stats.get("total", 0),
-        )
+        if cached_data and cached_stats:
+            # Return data from cache
+            return TeamResponse(
+                ranking=[TeamStatistics.model_validate(item) for item in cached_data],
+                total=cached_stats.get("total", 0),
+            )
 
     # Cache miss, query from database
     response = TeamResponse(ranking=[], total=0)
@@ -209,25 +221,26 @@ async def get_team_ranking(
     stats_data = {"total": total_count}
 
     # Create background task to cache data under the generation captured before the query
-    background_tasks.add_task(
-        cache_service.cache_team_ranking,
-        ruleset,
-        sort,
-        cache_data,
-        page,
-        ttl=settings.ranking_cache_expire_minutes * 60,
-        version=team_version,
-    )
+    if team_version is not None:
+        background_tasks.add_task(
+            cache_service.cache_team_ranking,
+            ruleset,
+            sort,
+            cache_data,
+            page,
+            ttl=settings.ranking_cache_expire_minutes * 60,
+            version=team_version,
+        )
 
-    # Cache statistics
-    background_tasks.add_task(
-        cache_service.cache_team_stats,
-        ruleset,
-        sort,
-        stats_data,
-        ttl=settings.ranking_cache_expire_minutes * 60,
-        version=team_version,
-    )
+        # Cache statistics
+        background_tasks.add_task(
+            cache_service.cache_team_stats,
+            ruleset,
+            sort,
+            stats_data,
+            ttl=settings.ranking_cache_expire_minutes * 60,
+            version=team_version,
+        )
 
     # Return current page results
     response.ranking = current_page_data

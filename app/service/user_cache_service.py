@@ -6,7 +6,6 @@ Caches user information with hot caching and real-time refresh capabilities.
 import asyncio
 from collections.abc import Mapping, Sequence
 import json
-import time
 from typing import TYPE_CHECKING, Any, cast
 
 from app.config import settings
@@ -18,7 +17,7 @@ from app.dependencies.database import with_db
 from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, utcnow
 from app.log import logger
 from app.models.score import GameMode
-from app.service.ranking_service import compute_profile_rank_map
+from app.service.ranking_service import RankMap, compute_profile_rank_map
 
 from redis.asyncio import Redis
 from sqlalchemy.orm import selectinload
@@ -41,17 +40,25 @@ USER_CACHE_KEY_VERSION = "v2"
 PRELOAD_CHUNK_SIZE = 25
 PRELOAD_CONCURRENCY = 4
 
-# Extend an index key's expiry to at least the given TTL without ever shortening
-# it. Older payloads may still be readable beyond a reduced cache expiration
-# setting, so the index must outlive every member it tracks. A missing TTL
-# (persistent key, -1) is assigned the requested TTL as well.
-_EXTEND_TTL_SCRIPT = """
-local current = redis.call('TTL', KEYS[1])
-local desired = tonumber(ARGV[1])
+# Write a cached payload and register it in its per-user index atomically.
+# Redis server TIME is used for both the membership score and expired-member
+# pruning, so a membership never expires earlier than the payload written in
+# the same call (client clock skew and queue latency cannot shorten it) and a
+# live payload can never be pruned out of the index.
+# ARGV: expire_seconds, payload, index_ttl.
+_INDEXED_CACHE_WRITE_SCRIPT = """
+local now = redis.call('TIME')
+local now_seconds = tonumber(now[1]) + tonumber(now[2]) / 1000000
+local expire = tonumber(ARGV[1])
+redis.call('SETEX', KEYS[1], ARGV[1], ARGV[2])
+redis.call('ZADD', KEYS[2], now_seconds + expire, KEYS[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_seconds)
+local current = redis.call('TTL', KEYS[2])
+local desired = tonumber(ARGV[3])
 if current < 0 or current < desired then
-    return redis.call('EXPIRE', KEYS[1], desired)
+    redis.call('EXPIRE', KEYS[2], desired)
 end
-return 0
+return 1
 """
 
 
@@ -311,17 +318,10 @@ class UserCacheService:
                 scores_json_list = [score.model_dump_json() for score in scores]  # pyright: ignore[reportAttributeAccessIssue]
             cached_data = f"[{','.join(scores_json_list)}]"
             index_key = self._get_scores_index_key(user_id)
-            now = time.time()
             index_ttl = max(expire_seconds, settings.user_scores_cache_expire_seconds) + 60
-            # A transaction keeps the payload and its index membership atomic:
-            # an invalidation cannot snapshot the index between SETEX and ZADD
-            # and miss an entry that is still readable.
-            async with self.redis.pipeline(transaction=True) as pipe:
-                pipe.setex(cache_key, expire_seconds, cached_data)
-                pipe.zadd(index_key, {cache_key: now + expire_seconds})
-                pipe.zremrangebyscore(index_key, "-inf", now)
-                pipe.eval(_EXTEND_TTL_SCRIPT, 1, index_key, index_ttl)
-                await pipe.execute()
+            await self.redis.eval(
+                _INDEXED_CACHE_WRITE_SCRIPT, 2, cache_key, index_key, expire_seconds, cached_data, index_ttl
+            )
             logger.debug(f"Cached user {user_id} scores ({score_type}) for {expire_seconds}s")
         except Exception as e:
             logger.error(f"Error caching user scores: {e}")
@@ -364,15 +364,11 @@ class UserCacheService:
                     serialized_beatmapsets.append(safe_json_dumps(bms))
             cached_data = f"[{','.join(serialized_beatmapsets)}]"
             index_key = self._get_beatmapsets_index_key(user_id)
-            now = time.time()
             index_ttl = max(expire_seconds, settings.user_beatmapsets_cache_expire_seconds) + 60
             # Same atomic payload + membership write as the scores cache.
-            async with self.redis.pipeline(transaction=True) as pipe:
-                pipe.setex(cache_key, expire_seconds, cached_data)
-                pipe.zadd(index_key, {cache_key: now + expire_seconds})
-                pipe.zremrangebyscore(index_key, "-inf", now)
-                pipe.eval(_EXTEND_TTL_SCRIPT, 1, index_key, index_ttl)
-                await pipe.execute()
+            await self.redis.eval(
+                _INDEXED_CACHE_WRITE_SCRIPT, 2, cache_key, index_key, expire_seconds, cached_data, index_ttl
+            )
             logger.debug(f"Cached user {user_id} beatmapsets ({beatmapset_type}) for {expire_seconds}s")
         except Exception as e:
             logger.error(f"Error caching user beatmapsets: {e}")
@@ -489,8 +485,18 @@ class UserCacheService:
                 playmode_rows = (
                     await session.exec(select(User.id, User.playmode).where(col(User.id).in_(user_ids)))
                 ).all()
-                modes = {GameMode(mode) for _, mode in playmode_rows if mode is not None}
-                rank_maps = {mode: await compute_profile_rank_map(session, mode) for mode in modes}
+            modes = {GameMode(mode) for _, mode in playmode_rows if mode is not None}
+            rank_maps: dict[GameMode, RankMap] = {}
+            for mode in modes:
+                # Each map uses its own session: a failed query leaves that
+                # session unusable, and other modes must still preload. A mode
+                # missing from ``rank_maps`` falls back to per-user rank
+                # getters inside the chunks.
+                try:
+                    async with with_db() as session:
+                        rank_maps[mode] = await compute_profile_rank_map(session, mode)
+                except Exception as e:
+                    logger.error(f"Failed to precompute profile ranks for {mode}: {e}")
 
             chunks = [user_ids[i : i + PRELOAD_CHUNK_SIZE] for i in range(0, len(user_ids), PRELOAD_CHUNK_SIZE)]
             semaphore = asyncio.Semaphore(PRELOAD_CONCURRENCY)
