@@ -803,10 +803,7 @@ async def create_solo_score(
         details = {"ruleset_id": ruleset_id, "ruleset_hash": ruleset_hash}
 
         # The result may have useful information in its own message
-        if result.error_msg:
-            details.update({"error": result.error_msg})
-
-        raise RequestError(ErrorType.RULESET_VERSION_CHECK_FAILED, details)
+        raise RequestError(ErrorType.RULESET_VERSION_CHECK_FAILED, details, message=result.error_msg)
 
     background_task.add_task(_preload_beatmap_for_pp_calculation, beatmap_id)
     async with db:
@@ -945,10 +942,7 @@ async def create_playlist_score(
         details = {"ruleset_id": ruleset_id, "ruleset_hash": ruleset_hash}
 
         # The result may have useful information in its own message
-        if result.error_msg:
-            details.update({"error": result.error_msg})
-
-        raise RequestError(ErrorType.RULESET_VERSION_CHECK_FAILED, details)
+        raise RequestError(ErrorType.RULESET_VERSION_CHECK_FAILED, details, message=result.error_msg)
 
     if await current_user.is_restricted(session):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
@@ -1562,7 +1556,7 @@ async def reorder_score_pin(
     if (after_score_id is None) == (before_score_id is None):
         raise RequestError(
             ErrorType.INVALID_REQUEST,
-            {"error": "Either after_score_id or before_score_id must be provided (but not both)"},
+            message="Either after_score_id or before_score_id must be provided (but not both)",
         )
 
     all_pinned_scores = (
@@ -1585,7 +1579,7 @@ async def reorder_score_pin(
     reference_score = next((s for s in all_pinned_scores if s.id == reference_score_id), None)
     if not reference_score:
         detail = "After score not found" if after_score_id else "Before score not found"
-        raise RequestError(ErrorType.SCORE_NOT_FOUND, {"error": detail})
+        raise RequestError(ErrorType.SCORE_NOT_FOUND, message=detail)
 
     ordered_scores = [score for score in all_pinned_scores if score.id != score_id]
     reference_index = ordered_scores.index(reference_score)

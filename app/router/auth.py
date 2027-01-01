@@ -10,7 +10,7 @@ Complies with osu! OAuth 2.0 specification.
 
 from datetime import timedelta
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NoReturn
 
 from app.auth import (
     authenticate_user,
@@ -40,7 +40,6 @@ from app.models.error import ErrorType, RequestError
 from app.models.events.user import UserLoginEvent, UserRegisteredEvent
 from app.models.extended_auth import ExtendedTokenResponse
 from app.models.oauth import (
-    OAuthErrorResponse,
     RegistrationRequestErrors,
     TokenResponse,
     UserRegistrationErrors,
@@ -76,8 +75,24 @@ def raise_oauth_error(error: str, error_type: ErrorType, hint: str | None = None
     """
 
     # error_description -> Fallback message in ErrorType
-    error_data = OAuthErrorResponse(error=error, error_description=error_type.value[2], hint=hint)
-    raise RequestError(error_type, details=error_data.model_dump())
+    raise RequestError(error_type, details={"hint": hint}, oauth_error_code=error)
+
+
+PASSWORD_RESET_ERROR_TYPES: dict[str, ErrorType] = {
+    "Request too frequent, please try again later": ErrorType.RATE_LIMITED,
+    "Email sending failed, please try again later": ErrorType.EMAIL_SEND_FAILED,
+    "Service temporarily unavailable, please try again later": ErrorType.SERVICE_UNAVAILABLE,
+    "Verification code invalid or expired": ErrorType.PASSWORD_RESET_CODE_INVALID,
+    "Verification code data format error": ErrorType.PASSWORD_RESET_CODE_INVALID,
+    "Verification code incorrect": ErrorType.PASSWORD_RESET_CODE_INVALID,
+    "Password must be at least 6 characters": ErrorType.PASSWORD_TOO_SHORT,
+    "Password reset failed, please try again later": ErrorType.SERVICE_UNAVAILABLE,
+}
+
+
+def raise_password_reset_error(message: str) -> NoReturn:
+    error_type = PASSWORD_RESET_ERROR_TYPES.get(message, ErrorType.INTERNAL)
+    raise RequestError(error_type, message=message)
 
 
 def validate_email(email: str) -> list[str]:
@@ -714,9 +729,10 @@ async def request_password_reset(
     if settings.enable_turnstile_verification and not user_agent.is_client:
         success, error_msg = await turnstile_service.verify_token(cf_turnstile_response, ip_address)
         if not success:
-            return JSONResponse(
+            raise RequestError(
+                ErrorType.INVALID_VERIFICATION_TOKEN,
                 status_code=400,
-                content={"success": False, "error": f"Verification failed: {error_msg}"},
+                message=f"Verification failed: {error_msg}",
             )
 
     # Get client info
@@ -732,8 +748,7 @@ async def request_password_reset(
 
     if success:
         return JSONResponse(status_code=200, content={"success": True, "message": message})
-    else:
-        return JSONResponse(status_code=400, content={"success": False, "error": message})
+    raise_password_reset_error(message)
 
 
 @router.post("/password-reset/reset", name="Reset Password", description="Reset password using verification code.")
@@ -769,5 +784,4 @@ async def reset_password(
 
     if success:
         return JSONResponse(status_code=200, content={"success": True, "message": message})
-    else:
-        return JSONResponse(status_code=400, content={"success": False, "error": message})
+    raise_password_reset_error(message)

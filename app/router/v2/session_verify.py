@@ -5,7 +5,7 @@ authentication (API v2). Supports both email verification codes and TOTP-based
 two-factor authentication.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from app.auth import verify_user_totp
 from app.config import settings
@@ -33,7 +33,7 @@ from app.service.verification_service import (
 from .router import router
 
 from fastapi import Depends, Form, Header, Request, Security, status
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 
@@ -149,13 +149,7 @@ async def verify_session(
             user_agent,
             country,
         )
-        return JSONResponse(
-            status_code=401,
-            content={
-                "error": "User TOTP is unavailable, switched to email verification",
-                "method": "mail",
-            },
-        )
+        raise RequestError(ErrorType.TOTP_UNAVAILABLE_SWITCHED_TO_MAIL, {"method": "mail"})
     try:
         if method == "totp":
             if not await verify_user_totp(db, redis, user_id, verification_key):
@@ -192,10 +186,10 @@ async def verify_session(
             login_method=f"{method or 'password'}_verification",
             notes=f"verification_failed: {error}",
         )
-        content = {"error": "Verification failed", "method": failed_method}
+        details: dict[str, Any] = {"method": failed_method}
         if error.reason:
-            content["reason"] = error.reason
-        return JSONResponse(status_code=401, content=content)
+            details["reason"] = error.reason
+        raise RequestError(ErrorType.VERIFICATION_FAILED, details)
     except Exception:
         await db.rollback()
         raise
@@ -240,11 +234,11 @@ async def reissue_verification_code(
     current_user, token = user_and_token
     user_id, token_id = current_user.id, token.id
     if not await LoginSessionService.check_is_need_verification(db, user_id, token_id):
-        return SessionReissueResponse(success=False, message="Current session does not require verification")
+        raise RequestError(ErrorType.VERIFICATION_REISSUE_UNAVAILABLE)
     method = await LoginSessionService.verification_method(db, redis, user_id, token_id, api_version)
     if method != "mail":
-        return SessionReissueResponse(success=False, message="Current session does not support code reissue")
-    success, message, _ = await EmailVerificationService.resend_verification_code(
+        raise RequestError(ErrorType.VERIFICATION_REISSUE_UNAVAILABLE)
+    success, message, response = await EmailVerificationService.resend_verification_code(
         db,
         redis,
         user_id,
@@ -254,7 +248,11 @@ async def reissue_verification_code(
         user_agent,
         current_user.country_code,
     )
-    return SessionReissueResponse(success=success, message=message)
+    if not success:
+        if response.get("error") == "rate_limited":
+            raise RequestError(ErrorType.RATE_LIMITED, message=message)
+        raise RequestError(ErrorType.EMAIL_SEND_FAILED, message=message)
+    return SessionReissueResponse(success=True, message=message)
 
 
 @router.post(
@@ -318,5 +316,5 @@ async def fallback_email(
     )
     # An already queued email still makes this an effective fallback.
     if not success and response.get("error") != "rate_limited":
-        raise RequestError(ErrorType.USER_NOT_VERIFIED, {"method": "mail", "error": message})
+        raise RequestError(ErrorType.EMAIL_SEND_FAILED, {"method": "mail"}, message=message)
     return VerifyMethod()

@@ -132,7 +132,7 @@ async def search_beatmapset(
     if query.s in ("mine", "favourites"):
         unsupported.append(query.s)
     if unsupported:
-        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"filters": ", ".join(unsupported)})
+        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"args": ", ".join(unsupported)})
 
     # Generate hash for query and cursor for caching
     query_hash = generate_hash(query.model_dump())
@@ -151,7 +151,7 @@ async def search_beatmapset(
         await cache_service.cache_search_result(query_hash, cursor_hash, sets.model_dump())
         return sets
     except HTTPError as e:
-        raise RequestError(ErrorType.INTERNAL, {"message": str(e)}) from e
+        raise RequestError(ErrorType.INTERNAL, message="Failed to search beatmapsets") from e
 
 
 @router.get(
