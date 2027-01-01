@@ -387,7 +387,11 @@ def _collect_validation_fields(errors: list[dict[str, Any]]) -> list[str]:
     fields: list[str] = []
     for error in errors:
         loc = error.get("loc", ())
-        parts = [str(part) for part in loc if str(part) not in VALIDATION_LOC_PREFIXES]
+        parts = [str(part) for part in loc]
+        # The first part of loc is always the request location (body/query/path/...)
+        # The rest are the real field names (e.g. user page's body field)
+        if parts and parts[0] in VALIDATION_LOC_PREFIXES:
+            parts = parts[1:]
         if parts:
             field = ".".join(parts)
             if field not in fields:
