@@ -39,6 +39,15 @@ class ErrorType(Enum):
     SESSION_FALLBACK_UNNEEDED = ErrorEntry(
         "session_fallback_unneeded", 400, "Fallback is unnecessary for the current session"
     )
+    VERIFICATION_FAILED = ErrorEntry("verification_failed", 401, "Verification failed")
+    TOTP_UNAVAILABLE_SWITCHED_TO_MAIL = ErrorEntry(
+        "totp_unavailable_switched_to_mail", 401, "User TOTP is unavailable, switched to email verification"
+    )
+    VERIFICATION_REISSUE_UNAVAILABLE = ErrorEntry(
+        "verification_reissue_unavailable",
+        400,
+        "Verification code cannot be reissued for the current session",
+    )
 
     # Not found
     NOT_FOUND = ErrorEntry("not_found", 404, "Not found")
@@ -77,12 +86,13 @@ class ErrorType(Enum):
     # Validation / bad request
     INVALID_REQUEST = ErrorEntry("invalid_request", 400, "Invalid request")
     FIELDS_MISSING = ErrorEntry("fields_missing", 422, "The following fields are required: {required}")
+    FIELDS_INVALID = ErrorEntry("fields_invalid", 422, "The following fields are invalid or missing: {args}")
     INVALID_RULESET_ID = ErrorEntry("invalid_ruleset_id", 422, "Invalid ruleset ID")
     INVALID_BEATMAPSET_TYPE = ErrorEntry("invalid_beatmapset_type", 422, "Invalid beatmapset type")
     UNSUPPORTED_BEATMAPSET_SEARCH_FILTER = ErrorEntry(
         "unsupported_beatmapset_search_filter",
         400,
-        "These beatmap search filters are not supported on this server: {filters}",
+        "These beatmap search filters are not supported on this server: {args}",
     )
     BEATMAP_LOOKUP_ARGS_MISSING = ErrorEntry(
         "beatmap_lookup_args_missing",
@@ -181,11 +191,11 @@ class ErrorType(Enum):
     )
 
     # File / IO
-    FILE_SIZE_EXCEEDS_LIMIT = ErrorEntry("file_size_exceeds_limit", 422, "File size exceeds 10MB limit")
+    FILE_SIZE_EXCEEDS_LIMIT = ErrorEntry("file_size_exceeds_limit", 422, "File size exceeds the limit")
     FILE_EMPTY = ErrorEntry("file_empty", 422, "File cannot be empty")
     INVALID_IMAGE_FORMAT = ErrorEntry("invalid_image_format", 422, "Invalid image format")
     IMAGE_DIMENSIONS_EXCEED_LIMIT = ErrorEntry(
-        "image_dimensions_exceed_limit", 422, "Image size exceeds the limit of {args}"
+        "image_dimensions_exceed_limit", 422, "Image dimensions exceed the limit of {args}"
     )
     ERROR_PROCESSING_IMAGE = ErrorEntry("error_processing_image", 422, "Error processing image: {args}")
     AUDIO_FILE_TOO_LARGE = ErrorEntry("audio_file_too_large", 413, "Audio file too large")
@@ -276,8 +286,17 @@ class ErrorType(Enum):
         "more than one scope at a time.",
     )
     SIGNIN_INFO_REQUIRED = ErrorEntry("signin_info_required", 422, "Username and password required")
+    PASSWORD_TOO_SHORT = ErrorEntry("password_too_short", 400, "Password must be at least 6 characters")
+    PASSWORD_RESET_CODE_INVALID = ErrorEntry("password_reset_code_invalid", 400, "Verification code invalid or expired")
     INVALID_VERIFICATION_TOKEN = ErrorEntry("invalid_verification_token", 422, "Invalid or expired verification token")
     REFRESH_TOKEN_REQUIRED = ErrorEntry("refresh_token_required", 422, "Refresh token required")
+
+    # Generic HTTP / infrastructure
+    RATE_LIMITED = ErrorEntry("rate_limited", 429, "Too many requests. Please try again later.")
+    SERVICE_UNAVAILABLE = ErrorEntry(
+        "service_unavailable", 503, "Service temporarily unavailable, please try again later."
+    )
+    EMAIL_SEND_FAILED = ErrorEntry("email_send_failed", 503, "Failed to send the email. Please try again later.")
     INVALID_REFRESH_TOKEN = ErrorEntry("invalid_refresh_token", 403, "Invalid refresh token")
     AUTH_CODE_REQUIRED = ErrorEntry("auth_code_required", 422, "Authorization code required")
     INVALID_AUTH_CODE = ErrorEntry("invalid_auth_code", 403, "Invalid authorization code")
