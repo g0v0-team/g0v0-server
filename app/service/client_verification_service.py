@@ -1,9 +1,12 @@
 """Service for verifying client versions against known valid versions."""
 
 import asyncio
+import contextlib
 import json
+import time
 
 from app.config import settings
+from app.helpers import bg_tasks
 from app.log import logger
 from app.models.version import VersionCheckResult, VersionList
 from app.path import CONFIG_DIR
@@ -13,100 +16,269 @@ import httpx
 from httpx import AsyncClient
 
 HASHES_DIR = CONFIG_DIR / "client_versions.json"
+TEMP_HASHES_DIR = CONFIG_DIR / "client_versions.json.tmp"
+MAX_TRACKED_UNKNOWN_HASHES = 1024
 
 
 class ClientVerificationService:
     """A service to verify client versions against known valid versions.
 
-    Attributes:
-        version_lists (list[VersionList]): A list of version lists fetched from remote sources.
+    Version lists are fetched from the configured URLs at startup and periodically,
+    applied to memory immediately and persisted atomically to disk. An unknown hash
+    triggers a rate-limited on-demand refresh, so a newly published client build does
+    not have to wait for the next scheduled poll.
 
     Methods:
-        init(): Initialize the service by loading version data from disk and refreshing from remote.
-        refresh(): Fetch the latest version lists from configured URLs and store them locally.
+        init(): Load cached data and refresh from remote sources.
+        refresh(): Fetch the latest version lists, apply them and persist them.
         load_from_disk(): Load version lists from the local JSON file.
-        validate_client_version(client_version: str) -> VersionCheckResult: Validate a given client version against the known versions.
-    """  # noqa: E501
+        validate_client_version(client_version: str) -> VersionCheckResult: Validate a given client hash.
+    """
 
     def __init__(self) -> None:
         self.original_version_lists: dict[str, list[VersionList]] = {}
         self.versions: dict[str, tuple[str, str, str]] = {}
         self._lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
+        self._etags: dict[str, str] = {}
+        self._last_refresh_attempt: float = 0.0
+        self._unknown_first_seen: dict[str, float] = {}
+        self._reported_unknown: set[str] = set()
 
     async def init(self) -> None:
-        """Initialize the service by loading version data from disk and refreshing from remote."""
+        """Initialize the service from disk and refresh from remote sources."""
         await self.load_from_disk(first_load=True)
-        await self.refresh()
-        await self.load_from_disk()
+        if self.versions:
+            # Keep serving cached data while refreshing in the background so startup
+            # never depends on remote reachability.
+            bg_tasks.add_task(self.refresh)
+        elif not await self.refresh():
+            logger.error(
+                "Client version list is empty and could not be fetched at startup; "
+                "score submissions will be rejected until a refresh succeeds"
+            )
 
-    async def refresh(self) -> None:
-        """Fetch the latest version lists from configured URLs and store them locally."""
-        lists: dict[str, list[VersionList]] = self.original_version_lists.copy()
-        async with AsyncClient() as client:
+    async def refresh(self) -> bool:
+        """Fetch the latest version lists from configured URLs.
+
+        Failed sources keep their previously loaded data, and configured URLs that are
+        no longer present are dropped. Memory is updated even if the disk write fails.
+
+        Returns:
+            bool: Whether at least one source returned usable data.
+        """
+        async with self._refresh_lock:
+            return await self._refresh_locked()
+
+    async def _refresh_locked(self) -> bool:
+        self._last_refresh_attempt = time.monotonic()
+        async with self._lock:
+            previous = self.original_version_lists.copy()
+
+        fetched: dict[str, list[VersionList]] = {}
+        etags: dict[str, str] = {}
+        any_success = False
+        async with AsyncClient(follow_redirects=True) as client:
             for url in settings.client_version_urls:
+                headers: dict[str, str] = {}
+                previous_etag = self._etags.get(url)
+                if previous_etag:
+                    headers["If-None-Match"] = previous_etag
                 try:
-                    resp = await client.get(url, timeout=10)
+                    resp = await client.get(url, timeout=10, headers=headers)
+                    if resp.status_code == 304:
+                        any_success = True
+                        if previous_etag:
+                            etags[url] = previous_etag
+                        data = previous.get(url)
+                        if data:
+                            fetched[url] = data
+                        continue
                     resp.raise_for_status()
                     data = resp.json()
-                    if len(data) == 0:
-                        logger.warning(f"Client version list from {url} is empty")
+                    if not isinstance(data, list) or len(data) == 0:
+                        logger.warning(f"Client version list from {url} is empty or malformed")
                         continue
-                    lists[url] = data
-                    logger.info(f"Fetched client version list from {url}, total {len(data)} clients")
+                    fetched[url] = data
+                    any_success = True
+                    etag = resp.headers.get("etag")
+                    if etag:
+                        etags[url] = etag
+                    logger.info(f"Fetched client version list from {url}, total {len(data)} lists")
                 except httpx.TimeoutException:
                     logger.warning(f"Timeout when fetching client version list from {url}")
                 except Exception as e:
                     logger.warning(f"Failed to fetch client version list from {url}: {e}")
-        async with aiofiles.open(HASHES_DIR, "wb") as f:
-            await f.write(json.dumps(lists).encode("utf-8"))
+
+        merged: dict[str, list[VersionList]] = {}
+        for url in settings.client_version_urls:
+            data = fetched.get(url) or previous.get(url)
+            if data:
+                merged[url] = data
+
+        if not merged:
+            logger.error("No client version list available from any configured URL; keeping existing data")
+            return False
+
+        self._etags = etags
+        async with self._lock:
+            self.original_version_lists = merged
+            self.versions = self._build_versions(merged)
+            total_hashes = len(self.versions)
+        if merged != previous:
+            await self._save_to_disk(merged)
+
+        if any_success:
+            logger.info(f"Client version list ready: {total_hashes} client hashes from {len(merged)} source(s)")
+        else:
+            logger.warning(f"All client version sources failed; keeping {total_hashes} previously loaded client hashes")
+        return any_success
+
+    async def _save_to_disk(self, lists: dict[str, list[VersionList]]) -> None:
+        try:
+            payload = json.dumps(lists).encode("utf-8")
+            async with aiofiles.open(TEMP_HASHES_DIR, "wb") as f:
+                await f.write(payload)
+            TEMP_HASHES_DIR.replace(HASHES_DIR)
+        except Exception as e:
+            logger.error(f"Failed to persist client version list to disk: {e}")
+            with contextlib.suppress(OSError):
+                TEMP_HASHES_DIR.unlink(missing_ok=True)
 
     async def load_from_disk(self, first_load: bool = False) -> None:
-        """Load version lists from the local JSON file."""
+        """Load version lists from the local JSON file.
+
+        Previously loaded data is kept when the file is missing or malformed.
+        """
         async with self._lock:
-            self.versions.clear()
-            try:
-                if not HASHES_DIR.is_file() and not first_load:
+            if not HASHES_DIR.is_file():
+                if not first_load:
                     logger.warning("Client version list file does not exist on disk")
-                    return
+                return
+            try:
                 async with aiofiles.open(HASHES_DIR, "rb") as f:
                     content = await f.read()
-                    self.original_version_lists = json.loads(content.decode("utf-8"))
-                    for version_list_group in self.original_version_lists.values():
-                        for version_list in version_list_group:
-                            for version_info in version_list["versions"]:
-                                for client_hash, os_name in version_info["hashes"].items():
-                                    self.versions[client_hash] = (
-                                        version_list["name"],
-                                        version_info["version"],
-                                        os_name,
-                                    )
-                    if not first_load:
-                        if len(self.versions) == 0:
-                            logger.warning("Client version list is empty after loading from disk")
-                        else:
-                            logger.info(
-                                "Loaded client version list from disk, "
-                                f"total {len(self.versions)} clients, {len(self.versions)} versions"
-                            )
+                data = json.loads(content.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object keyed by source URL")
+                versions = self._build_versions(data)
+                self.original_version_lists = data
+                self.versions = versions
             except Exception as e:
                 logger.exception(f"Failed to load client version list from disk: {e}")
+                return
+            if len(self.versions) == 0:
+                logger.warning("Client version list is empty after loading from disk")
+            else:
+                logger.info(f"Loaded client version list from disk, total {len(self.versions)} client hashes")
+
+    @staticmethod
+    def _build_versions(lists: dict[str, list[VersionList]]) -> dict[str, tuple[str, str, str]]:
+        versions: dict[str, tuple[str, str, str]] = {}
+        for source, version_list_group in lists.items():
+            if not isinstance(version_list_group, list):
+                logger.error(f"Ignoring malformed client version list from {source}: expected a list")
+                continue
+            for version_list in version_list_group:
+                try:
+                    name = version_list["name"]
+                    for version_info in version_list["versions"]:
+                        version = version_info["version"]
+                        for client_hash, os_name in version_info["hashes"].items():
+                            versions[client_hash] = (name, version, os_name)
+                except (KeyError, TypeError, AttributeError) as e:
+                    logger.error(f"Skipping malformed client version entry from {source}: {e}")
+        return versions
 
     async def validate_client_version(self, client_version: str) -> VersionCheckResult:
-        """Validate a given client version against the known versions.
+        """Validate a given client hash against the known versions.
+
+        Unknown hashes trigger a rate-limited refresh before being rejected, so a build
+        registered upstream becomes valid without waiting for the periodic poll.
 
         Args:
-            client_version (str): The client version string to validate.
+            client_version (str): The client version hash to validate.
 
         Returns:
             VersionCheckResult: The result of the validation.
         """
-        async with self._lock:
-            if client_version in self.versions:
-                name, version, os_name = self.versions[client_version]
-                return VersionCheckResult(is_valid=True, client_name=name, version=version, os=os_name)
+        result = await self._lookup(client_version)
+        if result:
+            return result
+
         if not settings.check_client_version:
             return VersionCheckResult(is_valid=True)
+
+        extra_version = settings.client_version_extra_hashes.get(client_version)
+        if extra_version is not None:
+            return VersionCheckResult(is_valid=True, version=extra_version)
+
+        if await self._maybe_refresh_on_miss():
+            result = await self._lookup(client_version)
+            if result:
+                return result
+
+        return self._handle_unknown(client_version)
+
+    async def _lookup(self, client_hash: str) -> VersionCheckResult | None:
+        async with self._lock:
+            found = self.versions.get(client_hash)
+        if found is None:
+            return None
+        name, version, os_name = found
+        return VersionCheckResult(is_valid=True, client_name=name, version=version, os=os_name)
+
+    async def _maybe_refresh_on_miss(self) -> bool:
+        cooldown = settings.client_version_refresh_cooldown_seconds
+        if cooldown <= 0:
+            return False
+        if self._refresh_lock.locked():
+            # A refresh is already in flight; wait for it so the caller can re-check.
+            async with self._refresh_lock:
+                return True
+        if time.monotonic() - self._last_refresh_attempt < cooldown:
+            return False
+        async with self._refresh_lock:
+            if time.monotonic() - self._last_refresh_attempt < cooldown:
+                return True
+            await self._refresh_locked()
+            return True
+
+    def _handle_unknown(self, client_hash: str) -> VersionCheckResult:
+        now = time.monotonic()
+        first_seen = self._unknown_first_seen.get(client_hash)
+        if first_seen is None:
+            first_seen = now
+            self._unknown_first_seen[client_hash] = first_seen
+            self._prune_unknown(now)
+        if client_hash not in self._reported_unknown:
+            self._reported_unknown.add(client_hash)
+            grace = settings.client_version_unknown_grace_seconds
+            if grace > 0:
+                logger.warning(
+                    f"Unregistered client version hash received: {client_hash} (grace window {grace}s active)"
+                )
+            else:
+                logger.warning(f"Unregistered client version hash received: {client_hash}")
+        grace = settings.client_version_unknown_grace_seconds
+        if grace > 0 and now - first_seen < grace:
+            return VersionCheckResult(is_valid=True)
         return VersionCheckResult(is_valid=False)
+
+    def _prune_unknown(self, now: float) -> None:
+        if len(self._unknown_first_seen) <= MAX_TRACKED_UNKNOWN_HASHES:
+            return
+        retention = max(settings.client_version_unknown_grace_seconds, 3600)
+        cutoff = now - retention
+        self._unknown_first_seen = {
+            client_hash: seen for client_hash, seen in self._unknown_first_seen.items() if seen >= cutoff
+        }
+        if len(self._unknown_first_seen) > MAX_TRACKED_UNKNOWN_HASHES:
+            recent = sorted(self._unknown_first_seen.items(), key=lambda item: item[1])[
+                -MAX_TRACKED_UNKNOWN_HASHES // 2 :
+            ]
+            self._unknown_first_seen = dict(recent)
+        self._reported_unknown.intersection_update(self._unknown_first_seen)
 
 
 _client_verification_service: ClientVerificationService | None = None
