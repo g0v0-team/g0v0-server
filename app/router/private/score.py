@@ -87,7 +87,7 @@ async def get_top_scores(
 
     wheres = [
         Score.gamemode == ruleset,
-        col(Score.id).in_(select(BestScore.score_id).where(BestScore.gamemode == ruleset)),
+        col(Score.id).in_(BestScore.ranked_score_ids(ruleset)),
     ]
 
     if page == 1:

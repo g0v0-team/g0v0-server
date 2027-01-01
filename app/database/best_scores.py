@@ -11,7 +11,7 @@ from .statistics import UserStatistics
 from .user import User
 
 from sqlalchemy.orm import Mapped
-from sqlmodel import BigInteger, Column, Field, Float, ForeignKey, Integer, Relationship, SQLModel, select
+from sqlmodel import BigInteger, Column, Field, Float, ForeignKey, Integer, Relationship, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -39,6 +39,11 @@ class BestScore(SQLModel, table=True):
         back_populates="ranked_score",
     )
     beatmap: Mapped["Beatmap"] = Relationship()
+
+    @classmethod
+    def ranked_score_ids(cls, mode: GameMode):
+        """Select best scores visible on the top scores leaderboard."""
+        return select(cls.score_id).where(cls.gamemode == mode, ~User.is_restricted_query(col(cls.user_id)))
 
     async def delete(self, session: AsyncSession):
         from .score import calculate_user_pp
