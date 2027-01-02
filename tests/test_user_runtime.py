@@ -53,14 +53,22 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
             "mods": [{"acronym": "HD"}],
         }
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            for fields in ({}, {"ruleset_id": "bad"}, {"ruleset_id": 99}, {"ruleset_id": 0}):
+            for fields, expected_field in (
+                ({}, "ruleset_id"),
+                ({"ruleset_id": "bad"}, "ruleset_id"),
+                ({"ruleset_id": 99}, "mods"),
+                ({"ruleset_id": 0}, "mods"),
+            ):
                 with (
                     self.subTest(fields=fields),
                     patch.object(settings, "disable_submission_mods", ["HD"] if fields.get("ruleset_id") == 0 else []),
                 ):
                     resp = await client.post("/submit", json=payload | fields)
                     assert resp.status_code == 422
-                    assert json.loads(resp.json()["error"])[0]["loc"][-1] in ("ruleset_id", "mods")
+                    error = resp.json()
+                    assert error["msg_key"] == "fields_invalid"
+                    assert error["args"] == expected_field
+                    assert expected_field in error["error"]
 
     async def test_preload_recovers_from_a_failed_flush(self):
         session = AsyncMock(spec=AsyncSession)

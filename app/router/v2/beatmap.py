@@ -270,4 +270,4 @@ async def get_beatmap_attributes(
     except HTTPStatusError:
         raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     except ConvertError as e:
-        raise RequestError(ErrorType.INVALID_REQUEST, {"error": str(e)}, status_code=400)
+        raise RequestError(ErrorType.INVALID_REQUEST, status_code=400, message=str(e))

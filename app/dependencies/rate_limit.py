@@ -8,9 +8,9 @@ from uuid import uuid4
 from app.config import settings
 from app.dependencies.database import redis_limit_client
 from app.dependencies.geoip import get_client_ip
+from app.models.error import ErrorType, RequestError
 
 from fastapi import Depends
-from fastapi_limiter.callback import default_callback
 from pyrate_limiter import Duration, Rate
 from redis.exceptions import NoScriptError
 from starlette.requests import Request
@@ -19,6 +19,10 @@ from starlette.responses import Response
 
 async def default_identifier(request: Request) -> str:
     return f"{get_client_ip(request)}:{request.scope['path']}"
+
+
+def _rate_limited_callback(request: Request, response: Response) -> None:  # noqa: ARG001
+    raise RequestError(ErrorType.RATE_LIMITED)
 
 
 REDIS_RATE_LIMIT_SCRIPT = """
@@ -55,7 +59,7 @@ class RedisRateLimiter:
         *rates: Rate,
         bucket_key: str,
         identifier: Callable[[Request], Any] = default_identifier,
-        callback: Callable[..., Any] = default_callback,
+        callback: Callable[..., Any] = _rate_limited_callback,
         weight: int = 1,
     ):
         self.rates = sorted(rates, key=lambda rate: rate.interval)
