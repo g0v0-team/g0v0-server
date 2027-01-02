@@ -16,6 +16,7 @@ from .rank_history import RankHistory
 
 from pydantic import field_validator
 from sqlalchemy import and_
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Relationship, col, func, select
@@ -221,7 +222,13 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
                 )
             )
         ).first()
-        if rank_history is None:
+        if rank_history is None and session.get_bind().dialect.name == "mysql":
+            # Concurrent profile refreshes can both observe a missing row for today.
+            stmt = mysql_insert(RankHistory).values(
+                user_id=statistics.user_id, mode=statistics.mode, date=today, rank=rank
+            )
+            await session.exec(stmt.on_duplicate_key_update(rank=rank))
+        elif rank_history is None:
             rank_history = RankHistory(
                 user_id=statistics.user_id,
                 mode=statistics.mode,
@@ -229,6 +236,6 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
                 rank=rank,
             )
             session.add(rank_history)
-        else:
+        elif rank_history.rank != rank:
             rank_history.rank = rank
     return rank

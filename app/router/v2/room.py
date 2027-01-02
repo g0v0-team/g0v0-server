@@ -228,7 +228,7 @@ async def create_room(
     await db.commit()
     await db.refresh(db_room)
     await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
-    created_room = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
+    created_room = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES, user_id=user_id)
     hub.emit(RoomCreatedEvent(room_id=db_room.id, host_user_id=user_id, name=db_room.name, category=db_room.category))
     return created_room
 
@@ -274,7 +274,8 @@ async def get_room(
     db_room = (await db.exec(select(Room).where(Room.id == room_id))).first()
     if db_room is None:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
-    resp = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES, user=current_user)
+    user_id = current_user.id if current_user is not None else None
+    resp = await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES, user_id=user_id)
     return resp
 
 
@@ -363,7 +364,7 @@ async def add_user_to_room(
         if joined:
             hub.emit(RoomUserJoinedEvent(room_id=room_id, user_id=user_id))
         await redis.publish("chat:room:joined", f"{db_room.channel_id}:{user_id}")
-        return await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES)
+        return await RoomModel.transform(db_room, includes=Room.SHOW_RESPONSE_INCLUDES, user_id=user_id)
     else:
         raise RequestError(ErrorType.ROOM_NOT_FOUND)
 

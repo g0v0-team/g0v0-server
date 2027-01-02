@@ -339,6 +339,11 @@ class SoloScoreSubmissionInfo(BaseModel):
     @field_validator("mods", mode="after")
     @classmethod
     def validate_mods(cls, mods: list[APIMod], info: ValidationInfo):
+        # Missing or invalid fields are omitted from the validated data.
+        ruleset_id = info.data.get("ruleset_id")
+        if ruleset_id is None:
+            return mods
+        ruleset_mods = API_MODS.get(ruleset_id, {})
         incompatible_mods = set()
         # check incompatible mods
         for mod in mods:
@@ -346,7 +351,7 @@ class SoloScoreSubmissionInfo(BaseModel):
                 raise ValueError(f"Mod {mod['acronym']} is disabled for submission")
             if mod["acronym"] in incompatible_mods:
                 raise ValueError(f"Mod {mod['acronym']} is incompatible with other mods")
-            setting_mods = API_MODS[info.data["ruleset_id"]].get(mod["acronym"])
+            setting_mods = ruleset_mods.get(mod["acronym"])
             if not setting_mods:
                 raise ValueError(f"Invalid mod: {mod['acronym']}")
             incompatible_mods.update(setting_mods["IncompatibleMods"])

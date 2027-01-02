@@ -109,7 +109,7 @@ class V1User(AllStrModel):
                 break
         if current_statistics:
             statistics = await UserStatisticsModel.transform(
-                current_statistics, country_code=db_user.country_code, includes=["country_rank"]
+                current_statistics, user_country=db_user.country_code, includes=["country_rank"]
             )
         else:
             statistics = None
@@ -181,7 +181,10 @@ async def get_user(
     is_id_query = type == "id" or user.isdigit()
 
     # Parse ruleset
-    ruleset = GameMode.from_int_extra(ruleset_id) if ruleset_id else None
+    try:
+        ruleset = GameMode.from_int_extra(ruleset_id) if ruleset_id is not None else None
+    except KeyError as exc:
+        raise RequestError(ErrorType.INVALID_RULESET_ID) from exc
 
     # If ID query, try to get from cache first
     cached_v1_user = None

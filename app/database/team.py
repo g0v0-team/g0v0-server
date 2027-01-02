@@ -145,6 +145,9 @@ class TeamResp(TeamBase):
     @classmethod
     async def from_db(cls, team: Team, session: AsyncSession, gamemode: GameMode | None = None) -> "TeamResp":
         statistics = await TeamStatistics.compute_statistics(session, team, gamemode)
+        member_count = (
+            await session.exec(select(func.count()).select_from(TeamMember).where(TeamMember.team_id == team.id))
+        ).one()
 
         data = team.model_dump()
         data.update(
@@ -153,7 +156,7 @@ class TeamResp(TeamBase):
                 "pp": statistics.performance,
                 "ranked_score": statistics.ranked_score,
                 "total_play_count": statistics.play_count,
-                "member_count": len(team.members),
+                "member_count": member_count,
             }
         )
 

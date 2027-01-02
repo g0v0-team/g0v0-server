@@ -43,9 +43,11 @@ class ItemAttemptsCountModel(DatabaseModel[ItemAttemptsCountDict]):
 
     @ondemand
     @staticmethod
-    async def user(_session: AsyncSession, item_attempts: "ItemAttemptsCount") -> UserDict:
+    async def user(
+        _session: AsyncSession, item_attempts: "ItemAttemptsCount", includes: list[str] | None = None
+    ) -> UserDict:
         user_instance = await item_attempts.awaitable_attrs.user
-        return await UserModel.transform(user_instance)
+        return await UserModel.transform(user_instance, includes=includes)
 
     @ondemand
     @staticmethod

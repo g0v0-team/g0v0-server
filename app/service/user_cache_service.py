@@ -17,7 +17,7 @@ from app.log import logger
 from app.models.score import GameMode
 
 from redis.asyncio import Redis
-from sqlmodel import col, select
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -353,43 +353,36 @@ class UserCacheService:
 
         self._refreshing = True
         try:
-            logger.info(f"Preloading cache for {len(user_ids)} users")
-
-            # Batch fetch users
-            users = (await session.exec(select(User).where(col(User.id).in_(user_ids)))).all()
-
-            # Serialize user info caching to avoid concurrent database access issues
+            # A rollback expires every ORM instance in the session. Keep only IDs across transactions.
             cached_count = 0
-            for user in users:
-                if user.id != BANCHOBOT_ID:
-                    try:
-                        await self._cache_single_user(user)
-                        cached_count += 1
-                    except Exception as e:
-                        logger.error(f"Failed to cache user {user.id}: {e}")
+            for user_id in dict.fromkeys(user_ids):
+                if user_id == BANCHOBOT_ID:
+                    continue
+                try:
+                    user = await session.get(User, user_id)
+                    if user is None:
+                        continue
+                    profile = await self._build_user_profile(user)
+                    await session.commit()
+                    await self.cache_user(profile)
+                    cached_count += 1
+                except Exception as e:
+                    await session.rollback()
+                    logger.error(f"Failed to cache user {user_id}: {e}")
 
             logger.info(f"Preloaded cache for {cached_count} users")
 
-        except Exception as e:
-            logger.error(f"Error preloading user cache: {e}")
         finally:
             self._refreshing = False
 
-    async def _cache_single_user(self, user: User):
-        """Cache a single user."""
-        try:
-            user_resp = await UserModel.transform(user, includes=User.USER_INCLUDES)
-
-            # Apply asset proxy processing
-            if settings.enable_asset_proxy:
-                try:
-                    user_resp = await replace_asset_urls(user_resp)
-                except Exception as e:
-                    logger.warning(f"Asset proxy processing failed for user cache {user.id}: {e}")
-
-            await self.cache_user(user_resp)
-        except Exception as e:
-            logger.error(f"Error caching single user {user.id}: {e}")
+    async def _build_user_profile(self, user: User) -> UserDict:
+        profile = await UserModel.transform(user, includes=User.USER_INCLUDES)
+        if settings.enable_asset_proxy:
+            try:
+                profile = await replace_asset_urls(profile)
+            except Exception as e:
+                logger.warning(f"Asset proxy processing failed for user cache {user.id}: {e}")
+        return profile
 
     async def refresh_user_cache_on_score_submit(self, session: AsyncSession, user_id: int, mode: GameMode):
         """Refresh user cache after score submission."""
@@ -417,11 +410,14 @@ class UserCacheService:
                 await session.commit()
                 await session.refresh(user)
                 await self.invalidate_user_cache(user_id)
-                await self._cache_single_user(user)
+                profile = await self._build_user_profile(user)
+                await session.commit()
+                await self.cache_user(profile)
                 logger.info(f"Refreshed cache for user {user_id} after score submit")
             else:
                 await self.invalidate_user_cache(user_id)
         except Exception as e:
+            await session.rollback()
             logger.error(f"Error refreshing user cache on score submit: {e}")
 
     async def get_cache_stats(self) -> dict:

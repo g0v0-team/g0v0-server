@@ -67,10 +67,10 @@ async def create_team(
     if (await current_user.awaitable_attrs.team_membership) is not None:
         raise RequestError(ErrorType.ALREADY_IN_TEAM)
 
-    is_existed = (await session.exec(select(exists()).where(Team.name == name))).first()
+    is_existed = (await session.exec(select(exists().where(col(Team.name) == name)))).first()
     if is_existed:
         raise RequestError(ErrorType.NAME_ALREADY_EXISTS)
-    is_existed = (await session.exec(select(exists()).where(Team.short_name == short_name))).first()
+    is_existed = (await session.exec(select(exists().where(col(Team.short_name) == short_name)))).first()
     if is_existed:
         raise RequestError(ErrorType.SHORT_NAME_ALREADY_EXISTS)
 
@@ -160,13 +160,15 @@ async def update_team(
 
     updated_fields = []
     if name is not None:
-        if (await session.exec(select(exists()).where(Team.name == name))).first():
+        if (await session.exec(select(exists().where(col(Team.name) == name, col(Team.id) != team_id)))).first():
             raise RequestError(ErrorType.NAME_ALREADY_EXISTS)
         else:
             team.name = name
             updated_fields.append("name")
     if short_name is not None:
-        if (await session.exec(select(exists()).where(Team.short_name == short_name))).first():
+        if (
+            await session.exec(select(exists().where(col(Team.short_name) == short_name, col(Team.id) != team_id)))
+        ).first():
             raise RequestError(ErrorType.SHORT_NAME_ALREADY_EXISTS)
         else:
             team.short_name = short_name
@@ -213,7 +215,7 @@ async def update_team(
         updated_fields.append("cover_url")
 
     if leader_id is not None:
-        if not (await session.exec(select(exists()).where(User.id == leader_id))).first():
+        if not (await session.exec(select(exists().where(col(User.id) == leader_id)))).first():
             raise RequestError(ErrorType.LEADER_NOT_FOUND)
         if not (
             await session.exec(select(TeamMember).where(TeamMember.user_id == leader_id, TeamMember.team_id == team.id))
@@ -294,6 +296,9 @@ async def get_team(
     team_id: Annotated[int, Path(..., description="Team ID")],
     gamemode: Annotated[GameMode | None, Query(description="Game mode")] = None,
 ):
+    team = await session.get(Team, team_id)
+    if team is None:
+        raise RequestError(ErrorType.TEAM_NOT_FOUND)
     members = (
         await session.exec(
             select(TeamMember).where(
@@ -303,7 +308,7 @@ async def get_team(
         )
     ).all()
     return {
-        "team": await TeamResp.from_db(members[0].team, session, gamemode),
+        "team": await TeamResp.from_db(team, session, gamemode),
         "members": await UserModel.transform_many([m.user for m in members], includes=["statistics", "country"]),
     }
 
@@ -332,7 +337,7 @@ async def request_join_team(
 
     if (
         await session.exec(
-            select(exists()).where(TeamRequest.team_id == team_id, TeamRequest.user_id == current_user.id)
+            select(exists().where(col(TeamRequest.team_id) == team_id, col(TeamRequest.user_id) == current_user.id))
         )
     ).first():
         raise RequestError(ErrorType.JOIN_REQUEST_ALREADY_EXISTS)
@@ -389,7 +394,7 @@ async def handle_request(
         raise RequestError(ErrorType.USER_NOT_FOUND)
 
     if req.method == "POST":
-        if (await session.exec(select(exists()).where(TeamMember.user_id == user_id))).first():
+        if (await session.exec(select(exists().where(col(TeamMember.user_id) == user_id)))).first():
             raise RequestError(ErrorType.USER_ALREADY_TEAM_MEMBER)
 
         session.add(TeamMember(user_id=user_id, team_id=team_id, joined_at=utcnow()))

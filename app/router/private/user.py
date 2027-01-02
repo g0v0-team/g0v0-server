@@ -43,7 +43,7 @@ from .router import router
 
 from fastapi import Body
 from pydantic import BaseModel, Field
-from sqlmodel import exists, select
+from sqlmodel import col, exists, select
 
 logger = log("User")
 
@@ -59,7 +59,7 @@ async def user_rename(
         # https://github.com/ppy/osu-web/blob/cae2fdf03cfb8c30c8e332cfb142e03188ceffef/app/Libraries/ChangeUsername.php#L48-L49
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
-    samename_user = (await session.exec(select(exists()).where(User.username == new_name))).first()
+    samename_user = (await session.exec(select(exists().where(col(User.username) == new_name)))).first()
     if samename_user:
         raise RequestError(ErrorType.USERNAME_EXISTS)
     errors = validate_username(new_name)
@@ -108,6 +108,7 @@ async def update_userpage(
     if await current_user.is_restricted(session):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
+    current_user_id = current_user.id
     try:
         errors = await asyncio.to_thread(bbcode_service.validate_bbcode, request.body)
         if errors:
@@ -120,7 +121,6 @@ async def update_userpage(
         # 更新数据库 - 直接更新用户对象
         current_user.page = Page(html=processed_page["html"], raw=processed_page["raw"])
         session.add(current_user)
-        current_user_id = current_user.id
         raw_length = len(request.body)
         html_length = len(processed_page["html"])
         await session.commit()
@@ -137,7 +137,7 @@ async def update_userpage(
         # 使用官方格式的错误响应：{'error': message}
         raise RequestError(ErrorType.INVALID_REQUEST, {"error": e.message})
     except Exception:
-        logger.exception(f"Failed to update user page for user {current_user.id}")
+        logger.exception(f"Failed to update user page for user {current_user_id}")
         raise RequestError(ErrorType.INTERNAL, {"error": "Failed to update user page"})
 
 

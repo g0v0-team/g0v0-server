@@ -133,7 +133,7 @@ async def add_relationship(
     if await current_user.is_restricted(db):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
     if not (
-        await db.exec(select(exists()).where((User.id == target) & ~User.is_restricted_query(col(User.id))))
+        await db.exec(select(exists().where(col(User.id) == target, ~User.is_restricted_query(col(User.id)))))
     ).first():
         raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
 
@@ -242,7 +242,7 @@ async def delete_relationship(
     if await current_user.is_restricted(db):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
     if not (
-        await db.exec(select(exists()).where((User.id == target) & ~User.is_restricted_query(col(User.id))))
+        await db.exec(select(exists().where(col(User.id) == target, ~User.is_restricted_query(col(User.id)))))
     ).first():
         raise RequestError(ErrorType.TARGET_USER_NOT_FOUND)
 

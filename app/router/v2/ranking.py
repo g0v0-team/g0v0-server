@@ -471,9 +471,8 @@ async def get_user_ranking(
 
     # Transform to response format
     ranking_data = []
-    user_country = current_user.country_code if current_user is not None else None
     for statistics in statistics_list:
-        user_stats_resp = await UserStatisticsModel.transform(statistics, includes=include, user_country=user_country)
+        user_stats_resp = await UserStatisticsModel.transform(statistics, includes=include, user_country=country)
         ranking_data.append(user_stats_resp)
 
     # Async cache data (don't wait for completion)

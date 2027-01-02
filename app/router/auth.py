@@ -60,7 +60,7 @@ from app.service.verification_service import (
 from fastapi import APIRouter, Form, Header, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlmodel import exists, select
+from sqlmodel import col, exists, select
 
 logger = log("Auth")
 
@@ -150,12 +150,12 @@ async def register_user(
     email_errors = validate_email(user_email)
     password_errors = validate_password(user_password)
 
-    result = await db.exec(select(exists()).where(User.username == user_username))
+    result = await db.exec(select(exists().where(col(User.username) == user_username)))
     existing_user = result.first()
     if existing_user:
         username_errors.append("Username is already taken")
 
-    result = await db.exec(select(exists()).where(User.email == user_email))
+    result = await db.exec(select(exists().where(col(User.email) == user_email)))
     existing_email = result.first()
     if existing_email:
         email_errors.append("Email is already taken")

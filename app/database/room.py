@@ -220,12 +220,15 @@ class RoomModel(DatabaseModel[RoomDict]):
     @ondemand
     @staticmethod
     async def current_user_score(
-        session: AsyncSession, room: "Room", includes: list[str] | None = None
+        session: AsyncSession, room: "Room", user_id: int | None = None, includes: list[str] | None = None
     ) -> "ItemAttemptsCountDict | None":
+        if user_id is None:
+            return None
         item_attempt = (
             await session.exec(
                 select(ItemAttemptsCount).where(
                     ItemAttemptsCount.room_id == room.id,
+                    ItemAttemptsCount.user_id == user_id,
                 )
             )
         ).first()

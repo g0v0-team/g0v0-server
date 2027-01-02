@@ -34,7 +34,7 @@ class FavouriteBeatmapset(AsyncAttrs, SQLModel, table=True):
         ),
     )
     date: datetime.datetime = Field(
-        default=datetime.datetime.now(datetime.UTC),
+        default_factory=lambda: datetime.datetime.now(datetime.UTC),
         sa_column=Column(
             DateTime,
         ),

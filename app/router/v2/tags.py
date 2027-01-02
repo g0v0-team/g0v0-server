@@ -66,16 +66,13 @@ async def check_user_can_vote(user: User, beatmap_id: int, session: AsyncSession
     Returns:
         bool: True if the user can vote, False otherwise.
     """
-    user_beatmap_score = (
-        await session.exec(
-            select(exists())
-            .where(Score.beatmap_id == beatmap_id)
-            .where(Score.user_id == user.id)
-            .where(col(Score.rank).not_in([Rank.F, Rank.D]))
-            .where(col(Score.beatmap).has(col(Beatmap.mode) == Score.gamemode))
-        )
-    ).first()
-    return user_beatmap_score is not None
+    eligible = exists().where(
+        col(Score.beatmap_id) == beatmap_id,
+        col(Score.user_id) == user.id,
+        col(Score.rank).not_in([Rank.F, Rank.D]),
+        col(Score.beatmap).has(col(Beatmap.mode) == Score.gamemode),
+    )
+    return (await session.exec(select(eligible))).one()
 
 
 @router.put(
@@ -107,8 +104,7 @@ async def vote_beatmap_tags(
 
     try:
         get_tag_by_id(tag_id)
-        beatmap = (await session.exec(select(exists()).where(Beatmap.id == beatmap_id))).first()
-        if beatmap is None or (not beatmap):
+        if not (await session.exec(select(exists().where(col(Beatmap.id) == beatmap_id)))).one():
             raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
         previous_votes = (
             await session.exec(

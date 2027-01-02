@@ -589,25 +589,12 @@ async def get_user_beatmapsets(
         resp = []
 
     elif type == BeatmapsetType.FAVOURITE:
-        if offset == 0:
-            date_cursor: datetime | None = None
-        else:
-            date_cursor = (
-                await session.exec(
-                    select(FavouriteBeatmapset.date)
-                    .where(FavouriteBeatmapset.user_id == user_id)
-                    .order_by(col(FavouriteBeatmapset.date).desc())
-                    .limit(1)
-                    .offset(offset - 1)
-                )
-            ).first()
-        if date_cursor is None:
-            return []
         favourites = (
             await session.exec(
                 select(FavouriteBeatmapset)
-                .where(FavouriteBeatmapset.user_id == user_id, col(FavouriteBeatmapset.date) <= date_cursor)
-                .order_by(col(FavouriteBeatmapset.date).desc())
+                .where(FavouriteBeatmapset.user_id == user_id)
+                .order_by(col(FavouriteBeatmapset.date).desc(), col(FavouriteBeatmapset.beatmapset_id).desc())
+                .offset(offset)
                 .limit(limit)
             )
         ).all()
