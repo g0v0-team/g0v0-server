@@ -167,6 +167,21 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
                 db.connection().exec_driver_sql("INSERT INTO scores VALUES (10, 1, ?, ?)", (mode, rank))
                 assert await check_user_can_vote(user, 1, session) is allowed
 
+    async def test_restricted_favourites_check_visibility_before_cache_lookup(self):
+        session = AsyncMock(spec=AsyncSession)
+        session.get.return_value = User(id=10)
+        session.exec.return_value = Mock(all=lambda: [1])
+        cache = AsyncMock()
+        cache.get_user_beatmapsets_from_cache.return_value = [{"id": 1}]
+        args = (session, BackgroundTasks(), cache, 10, BeatmapsetType.FAVOURITE)
+        with patch.object(User, "is_restricted", return_value=True):
+            for viewer in (User(id=20), None):
+                with self.assertRaises(RequestError) as error:  # noqa: PT027
+                    await get_user_beatmapsets(*args, viewer)
+                assert error.exception.status_code == 404
+            cache.get_user_beatmapsets_from_cache.assert_not_awaited()
+            assert await get_user_beatmapsets(*args, User(id=10)) == [{"id": 1, "has_favourited": True}]
+
     async def test_favourites_include_first_page_and_break_date_ties(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)

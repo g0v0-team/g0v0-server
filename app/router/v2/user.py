@@ -569,17 +569,16 @@ async def get_user_beatmapsets(
     Raises:
         RequestError: If user not found or invalid beatmapset type.
     """
-    # Try to get from cache first
+    user = await session.get(User, user_id)
+    if user is None or not await visible_to_current_user(user, current_user, session):
+        raise RequestError(ErrorType.USER_NOT_FOUND)
+
     cached_result = await cache_service.get_user_beatmapsets_from_cache(user_id, type.value, limit, offset)
     viewer_id = current_user.id if current_user is not None else None
     if cached_result is not None:
         if type == BeatmapsetType.FAVOURITE:
             return await apply_beatmapset_viewer_fields(session, cached_result, viewer_id)
         return cached_result
-
-    user = await session.get(User, user_id)
-    if not user or user.id == BANCHOBOT_ID or not await visible_to_current_user(user, current_user, session):
-        raise RequestError(ErrorType.USER_NOT_FOUND)
 
     async def cache_beatmapsets(beatmapsets: list[Any]):
         try:
