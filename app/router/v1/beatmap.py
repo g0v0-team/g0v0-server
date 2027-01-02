@@ -14,6 +14,7 @@ from app.database.favourite_beatmapset import FavouriteBeatmapset
 from app.database.score import Score
 from app.dependencies.database import Database, Redis
 from app.dependencies.fetcher import Fetcher
+from app.log import logger
 from app.models.beatmap import BeatmapRankStatus, Genre, Language
 from app.models.mods import int_to_mods
 from app.models.performance import OsuDifficultyAttributes
@@ -204,6 +205,43 @@ class V1Beatmap(AllStrModel):
         )
 
 
+async def _get_mapper_or_recent_beatmaps(
+    session: Database, user: str | None, user_type: str | None, since: datetime | None, limit: int
+) -> list[Beatmap]:
+    query = select(Beatmapset).options(selectinload(Beatmapset.beatmaps))
+    if user is not None:
+        where = Beatmapset.user_id == user if user_type == "id" or user.isdigit() else Beatmapset.creator == user
+        query = query.where(where)
+    elif since is not None:
+        query = query.where(col(Beatmapset.ranked_date) > since).limit(limit)
+    else:
+        return []
+
+    beatmaps: list[Beatmap] = []
+    for beatmapset in (await session.exec(query)).all():
+        if len(beatmaps) >= limit:
+            break
+        beatmaps.extend(beatmapset.beatmaps)
+    return beatmaps
+
+
+async def _format_beatmap(session: Database, beatmap: Beatmap, redis: Redis, fetcher: Fetcher, mods: int) -> V1Beatmap:
+    if beatmap.mode == GameMode.OSU:
+        try:
+            attrs = await calculate_beatmap_attributes(
+                beatmap.id,
+                beatmap.mode,
+                sorted(int_to_mods(mods), key=lambda m: m["acronym"]),
+                redis,
+                fetcher,
+            )
+            if isinstance(attrs, OsuDifficultyAttributes):
+                return await V1Beatmap.from_db(session, beatmap, attrs.aim_difficulty, attrs.speed_difficulty)
+        except Exception as exc:
+            logger.debug("Unable to include difficulty attributes for beatmap {}: {}", beatmap.id, exc)
+    return await V1Beatmap.from_db(session, beatmap, None, None)
+
+
 @router.get(
     "/get_beatmaps",
     name="Get Beatmaps",
@@ -250,58 +288,18 @@ async def get_beatmaps(
     Returns:
         List of V1Beatmap objects matching the criteria.
     """
-    beatmaps: list[Beatmap] = []
-    results = []
-    if beatmap_id == 0 or (beatmap_id is None and checksum is None and beatmapset_id == 0):
-        return []
     if beatmap_id is not None:
-        beatmaps.append(await Beatmap.get_or_fetch(session, fetcher, beatmap_id))
+        if beatmap_id == 0:
+            return []
+        beatmaps = [await Beatmap.get_or_fetch(session, fetcher, beatmap_id)]
     elif checksum is not None:
-        beatmaps.append(await Beatmap.get_or_fetch(session, fetcher, md5=checksum))
+        beatmaps = [await Beatmap.get_or_fetch(session, fetcher, md5=checksum)]
     elif beatmapset_id is not None:
+        if beatmapset_id == 0:
+            return []
         beatmapset = await Beatmapset.get_or_fetch(session, fetcher, beatmapset_id)
-        await beatmapset.awaitable_attrs.beatmaps
-        beatmaps = beatmapset.beatmaps[:limit] if len(beatmapset.beatmaps) > limit else beatmapset.beatmaps
-    elif user is not None:
-        where = Beatmapset.user_id == user if type == "id" or user.isdigit() else Beatmapset.creator == user
-        query = select(Beatmapset).where(where).options(selectinload(Beatmapset.beatmaps))
-        beatmapsets = (await session.exec(query)).all()
-        for beatmapset in beatmapsets:
-            if len(beatmaps) >= limit:
-                break
-            beatmaps.extend(beatmapset.beatmaps)
-    elif since is not None:
-        beatmapsets = (
-            await session.exec(
-                select(Beatmapset)
-                .where(col(Beatmapset.ranked_date) > since)
-                .options(selectinload(Beatmapset.beatmaps))
-                .limit(limit)
-            )
-        ).all()
-        for beatmapset in beatmapsets:
-            if len(beatmaps) >= limit:
-                break
-            beatmaps.extend(beatmapset.beatmaps)
+        beatmaps = (await beatmapset.awaitable_attrs.beatmaps)[:limit]
+    else:
+        beatmaps = await _get_mapper_or_recent_beatmaps(session, user, type, since, limit)
 
-    for beatmap in beatmaps:
-        if beatmap.mode == GameMode.OSU:
-            try:
-                attrs = await calculate_beatmap_attributes(
-                    beatmap.id,
-                    beatmap.mode,
-                    sorted(int_to_mods(mods), key=lambda m: m["acronym"]),
-                    redis,
-                    fetcher,
-                )
-                aim_diff = None
-                speed_diff = None
-                if isinstance(attrs, OsuDifficultyAttributes):
-                    aim_diff = attrs.aim_difficulty
-                    speed_diff = attrs.speed_difficulty
-                results.append(await V1Beatmap.from_db(session, beatmap, aim_diff, speed_diff))
-                continue
-            except Exception:
-                ...
-        results.append(await V1Beatmap.from_db(session, beatmap, None, None))
-    return results
+    return [await _format_beatmap(session, beatmap, redis, fetcher, mods) for beatmap in beatmaps]
