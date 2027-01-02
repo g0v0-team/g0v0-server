@@ -52,7 +52,7 @@ async def process_score_job(score_id: int, stage: str) -> None:
             # Same lock order as submission, including different scores for the same user.
             await lock_user(session, user_id)
             job = await session.get(ScoreProcessingJob, (score_id, stage), with_for_update=True)
-            if job is None or job.available_at > score_job_now():
+            if job is None or as_utc(job.available_at) > score_job_now():
                 return
             score = await session.get(Score, score_id, with_for_update=True, populate_existing=True)
             user = await session.get(User, user_id)
@@ -141,7 +141,7 @@ async def process_score_job(score_id: int, stage: str) -> None:
         try:
             async with with_db() as session:
                 job = await session.get(ScoreProcessingJob, (score_id, stage), with_for_update=True)
-                if job is not None and job.available_at <= score_job_now():
+                if job is not None and as_utc(job.available_at) <= score_job_now():
                     job.attempts += 1
                     job.available_at = score_job_now() + timedelta(seconds=min(300, 2 ** min(job.attempts, 9)))
                     await session.commit()

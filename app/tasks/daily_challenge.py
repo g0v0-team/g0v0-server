@@ -132,15 +132,15 @@ async def daily_challenge_job() -> None:
         )
         logger.success(f"Added today's daily challenge: {beatmap=}, {ruleset_id=}, {required_mods=}")
         return
-    except (ValueError, json.JSONDecodeError) as e:
+    except ValueError as e:
         logger.warning(f"Error processing daily challenge data: {e} Will try again in 5 minutes.")
     except Exception as e:
         logger.exception(f"Unexpected error in daily challenge job: {e} Will try again in 5 minutes.")
-        get_scheduler().add_job(
-            daily_challenge_job,
-            "date",
-            run_date=utcnow() + timedelta(minutes=5),
-        )
+    get_scheduler().add_job(
+        daily_challenge_job,
+        "date",
+        run_date=utcnow() + timedelta(minutes=5),
+    )
 
 
 @get_scheduler().scheduled_job(

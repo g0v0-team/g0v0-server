@@ -28,7 +28,6 @@ from app.helpers import as_utc, utcnow
 from app.helpers.background_task import bg_tasks
 from app.log import log
 from app.models.score import RULESETS_VERSION_HASH
-from app.router.notification.server import server
 from app.service.user_cache_service import get_user_cache_service
 from app.service.user_presence_mailbox import (
     enqueue_user_presence,
@@ -319,6 +318,9 @@ ipc_client: IPCClient | None = None
 
 async def init_ipc(redis_client: Redis):
     """Initialize the IPC client."""
+    # The notification router also imports the IPC client.
+    from app.router.notification.server import server
+
     global ipc_client
     ipc_client = IPCClient(redis_client)
     await ipc_client.init()

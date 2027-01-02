@@ -13,7 +13,7 @@ from app.log import logger
 from app.models.score import GameMode
 
 from sqlalchemy import exists
-from sqlmodel import select
+from sqlmodel import col, select
 
 
 async def create_rx_statistics() -> None:
@@ -40,9 +40,11 @@ async def create_rx_statistics() -> None:
                 ):
                     is_exist = (
                         await session.exec(
-                            select(exists()).where(
-                                UserStatistics.user_id == i,
-                                UserStatistics.mode == mode,
+                            select(
+                                exists().where(
+                                    col(UserStatistics.user_id) == i,
+                                    col(UserStatistics.mode) == mode,
+                                )
                             )
                         )
                     ).first()
@@ -53,9 +55,11 @@ async def create_rx_statistics() -> None:
             if settings.enable_ap:
                 is_exist = (
                     await session.exec(
-                        select(exists()).where(
-                            UserStatistics.user_id == i,
-                            UserStatistics.mode == GameMode.OSUAP,
+                        select(
+                            exists().where(
+                                col(UserStatistics.user_id) == i,
+                                col(UserStatistics.mode) == GameMode.OSUAP,
+                            )
                         )
                     )
                 ).first()
@@ -91,9 +95,11 @@ async def create_custom_ruleset_statistics() -> None:
 
                 is_exist = (
                     await session.exec(
-                        select(exists()).where(
-                            UserStatistics.user_id == i,
-                            UserStatistics.mode == mode,
+                        select(
+                            exists().where(
+                                col(UserStatistics.user_id) == i,
+                                col(UserStatistics.mode) == mode,
+                            )
                         )
                     )
                 ).first()

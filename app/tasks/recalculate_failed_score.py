@@ -5,7 +5,7 @@ and retries the calculation. Updates user statistics after
 successful recalculation.
 """
 
-from app.calculating import pre_fetch_and_calculate_pp
+from app.calculating import CalculateError, pre_fetch_and_calculate_pp
 from app.database.score import Score, calculate_user_pp
 from app.database.statistics import UserStatistics
 from app.dependencies.database import get_redis, with_db
@@ -26,45 +26,56 @@ async def recalculate_failed_score() -> None:
     """
     redis = get_redis()
     fetcher = await get_fetcher()
-    need_add = set()
-    affected_user = set()
-    while True:
-        scores = await redis.lpop("score:need_recalculate", 100)
-        if not scores:
-            break
-        if isinstance(scores, bytes):
-            scores = [scores]
-        async with with_db() as session:
-            for score_id in scores:
-                score_id = int(score_id)
-                score = await session.get(Score, score_id)
-                if score is None:
-                    continue
+    retry_ids: set[int] = set()
+    batch_ids: set[int] = set()
+    try:
+        while scores := await redis.lpop("score:need_recalculate", 100):
+            if isinstance(scores, str | bytes):
+                scores = [scores]
+            for raw in scores:
                 try:
-                    pp, successed = await pre_fetch_and_calculate_pp(
-                        score, session, redis, fetcher, raise_when_not_found=True
-                    )
-                except NoBeatmapError:
-                    logger.warning(f"Beatmap {score.beatmap_id} not found for score {score.id}, skipping recalculation")
-                    continue
-                if not successed:
-                    need_add.add(score_id)
-                else:
+                    batch_ids.add(int(raw))
+                except ValueError:
+                    logger.warning("Ignoring invalid score ID in the recalculation queue")
+            affected_users = set()
+            async with with_db() as session:
+                for score_id in batch_ids:
+                    score = await session.get(Score, score_id)
+                    if score is None:
+                        continue
+                    try:
+                        pp, succeeded = await pre_fetch_and_calculate_pp(
+                            score, session, redis, fetcher, raise_when_not_found=True
+                        )
+                    except NoBeatmapError:
+                        logger.warning("Beatmap {} not found for score {}, skipping", score.beatmap_id, score_id)
+                        continue
+                    except CalculateError as exc:
+                        logger.warning("PP calculation failed for score {}: {}", score_id, exc)
+                        retry_ids.add(score_id)
+                        continue
+                    if not succeeded:
+                        retry_ids.add(score_id)
+                        continue
                     score.pp = pp
-                    logger.info(
-                        f"Recalculated PP for score {score.id} (user: {score.user_id}) at {score.ended_at}: {pp}"
-                    )
-                    affected_user.add((score.user_id, score.gamemode))
-            await session.commit()
-            for user_id, gamemode in affected_user:
-                stats = (
-                    await session.exec(
-                        select(UserStatistics).where(UserStatistics.user_id == user_id, UserStatistics.mode == gamemode)
-                    )
-                ).first()
-                if not stats:
-                    continue
-                stats.pp, stats.hit_accuracy = await calculate_user_pp(session, user_id, gamemode)
-            await session.commit()
-    if need_add:
-        await redis.rpush("score:need_recalculate", *need_add)
+                    affected_users.add((score.user_id, score.gamemode))
+                    logger.info("Recalculated PP for score {}: {}", score_id, pp)
+
+                for user_id, gamemode in affected_users:
+                    stats = (
+                        await session.exec(
+                            select(UserStatistics).where(
+                                UserStatistics.user_id == user_id, UserStatistics.mode == gamemode
+                            )
+                        )
+                    ).first()
+                    if stats:
+                        stats.pp, stats.hit_accuracy = await calculate_user_pp(session, user_id, gamemode)
+                await session.commit()
+                batch_ids.clear()
+    finally:
+        # LPOP removes the entire batch before database work. Retain uncommitted
+        # scores and defer retries until this run finishes to avoid a tight loop.
+        retry_ids.update(batch_ids)
+        if retry_ids:
+            await redis.rpush("score:need_recalculate", *retry_ids)

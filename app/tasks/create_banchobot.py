@@ -11,7 +11,7 @@ from app.dependencies.database import with_db
 from app.log import logger
 from app.models.score import GameMode
 
-from sqlmodel import exists, select
+from sqlmodel import col, exists, select
 
 
 async def create_banchobot() -> None:
@@ -21,7 +21,7 @@ async def create_banchobot() -> None:
     daily challenges, and other automated interactions.
     """
     async with with_db() as session:
-        is_exist = (await session.exec(select(exists()).where(User.id == BANCHOBOT_ID))).first()
+        is_exist = (await session.exec(select(exists().where(col(User.id) == BANCHOBOT_ID)))).first()
         if not is_exist:
             banchobot = User(
                 username="BanchoBot",

@@ -48,10 +48,12 @@ async def calculate_user_rank(is_today: bool = False) -> None:
             for user in users:
                 is_exist = (
                     await session.exec(
-                        select(exists()).where(
-                            RankHistory.user_id == user.user_id,
-                            RankHistory.mode == gamemode,
-                            RankHistory.date == target_date,
+                        select(
+                            exists().where(
+                                col(RankHistory.user_id) == user.user_id,
+                                col(RankHistory.mode) == gamemode,
+                                col(RankHistory.date) == target_date,
+                            )
                         )
                     )
                 ).first()
@@ -60,7 +62,7 @@ async def calculate_user_rank(is_today: bool = False) -> None:
                         user_id=user.user_id,
                         mode=gamemode,
                         rank=rank,
-                        date=today,
+                        date=target_date,
                     )
                     session.add(rank_history)
                 else:
@@ -87,13 +89,13 @@ async def calculate_user_rank(is_today: bool = False) -> None:
                         user_id=user.user_id,
                         mode=gamemode,
                         rank=rank,
-                        date=today,
+                        date=target_date,
                     )
                     session.add(rank_top)
                 else:
                     if rank_top.rank > rank:
                         rank_top.rank = rank
-                        rank_top.date = today
+                        rank_top.date = target_date
 
                 rank += 1
                 processed_users += 1
