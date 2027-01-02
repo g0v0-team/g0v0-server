@@ -37,7 +37,20 @@ class TestBeatmapScoreCleanup(IsolatedAsyncioTestCase):
         with patch("app.service.beatmapset_update_service.lock_user", new_callable=AsyncMock) as lock:
             trace.attach_mock(lock, "user_lock")
             assert await _lock_beatmap_for_score_cleanup(session, 7) is beatmap
+            assert lock.await_args_list == [
+                call(session, 1),
+                call(session, 3),
+                call(session, 1),
+                call(session, 2),
+                call(session, 3),
+            ]
 
+        assert session.rollback.await_args_list == [call(), call()]
+        assert session.get.await_args_list == [
+            call(Beatmap, 7, with_for_update=True, populate_existing=True),
+            call(Beatmap, 7, with_for_update=True, populate_existing=True),
+        ]
+        assert session.exec.await_count == 3
         assert trace.mock_calls == [
             call.rollback(),
             call.user_lock(session, 1),
@@ -71,7 +84,24 @@ class TestBeatmapScoreCleanup(IsolatedAsyncioTestCase):
         trace.attach_mock(existing_scores[0].delete, "delete_a")
         trace.attach_mock(existing_scores[1].delete, "delete_b")
         trace.attach_mock(storage.delete_file, "delete_file")
-        storage.delete_file.side_effect = [OSError("unavailable"), None]
+        executed: list[str] = []
+
+        def record_execution(name: str):
+            async def execute(*_args, **_kwargs):
+                executed.append(name)
+
+            return execute
+
+        async def delete_file(filename: str):
+            executed.append(filename)
+            if filename == "old-a.osr":
+                raise OSError("unavailable")
+
+        session.flush.side_effect = record_execution("flush")
+        existing_scores[0].delete.side_effect = record_execution("delete_a")
+        existing_scores[1].delete.side_effect = record_execution("delete_b")
+        session.commit.side_effect = record_execution("commit")
+        storage.delete_file.side_effect = delete_file
 
         @asynccontextmanager
         async def fake_db():
@@ -100,4 +130,10 @@ class TestBeatmapScoreCleanup(IsolatedAsyncioTestCase):
             call.delete_file("old-a.osr"),
             call.delete_file("old-b.osr"),
         ]
+        session.flush.assert_awaited_once_with()
+        existing_scores[0].delete.assert_awaited_once_with(session, storage, delete_replay=False)
+        existing_scores[1].delete.assert_awaited_once_with(session, storage, delete_replay=False)
+        session.commit.assert_awaited_once_with()
+        assert storage.delete_file.await_args_list == [call("old-a.osr"), call("old-b.osr")]
+        assert executed == ["flush", "delete_a", "delete_b", "commit", "old-a.osr", "old-b.osr"]
         cache.invalidate_beatmap_lookup_cache.assert_awaited_once_with(1)
