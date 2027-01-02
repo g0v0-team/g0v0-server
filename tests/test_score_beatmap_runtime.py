@@ -11,7 +11,7 @@ from fastapi import BackgroundTasks
 from httpx import HTTPStatusError, Response
 from pydantic_settings import BaseSettings
 from sqlalchemy import create_engine
-from sqlmodel import Session, col
+from sqlmodel import Session, SQLModel, col
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
     from app.database import (
@@ -20,6 +20,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
         BeatmapModel,
         Beatmapset,
         BeatmapsetDict,
+        FavouriteBeatmapset,
         Score,
         SearchBeatmapsetsResp,
         User,
@@ -68,6 +69,73 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
                     assert result["has_favourited"] is is_owner
                     assert result["beatmaps"][0]["current_user_playcount"] == (2 if is_owner else 0)
                     assert result["beatmaps"][0]["current_user_tag_ids"] == ([3] if is_owner else [])
+
+    async def test_nested_beatmapset_favourite_belongs_to_the_viewer(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        names = (
+            "lazer_users",
+            "beatmapsets",
+            "beatmaps",
+            "failtime",
+            "favourite_beatmapset",
+            "beatmap_tags",
+            "beatmap_ratings",
+        )
+        SQLModel.metadata.create_all(engine, tables=[SQLModel.metadata.tables[n] for n in names])
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE scores (id INTEGER,beatmap_id INTEGER,passed BOOLEAN)")
+            conn.exec_driver_sql(
+                "CREATE TABLE beatmap_playcounts (user_id INTEGER,beatmap_id INTEGER,playcount INTEGER)"
+            )
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        with Session(engine) as session:
+            for uid in (10, 20):
+                session.add(User(id=uid, username=f"user{uid}", email=f"test{uid}@example.org", pw_bcrypt="test"))
+            session.add(
+                Beatmapset(
+                    id=1,
+                    artist="a",
+                    artist_unicode="a",
+                    covers=None,
+                    creator="creator",
+                    preview_url="",
+                    title="x",
+                    title_unicode="x",
+                    user_id=10,
+                    video=False,
+                    last_updated=now,
+                    submitted_date=now,
+                    ranked_date=now,
+                    beatmap_status=BeatmapRankStatus.RANKED,
+                )
+            )
+            session.add(
+                Beatmap(
+                    id=5,
+                    beatmapset_id=1,
+                    user_id=10,
+                    mode=GameMode.OSU,
+                    total_length=100,
+                    version="a",
+                    url="url",
+                    last_updated=now,
+                    beatmap_status=BeatmapRankStatus.RANKED,
+                )
+            )
+            session.add(FavouriteBeatmapset(user_id=10, beatmapset_id=1))
+            session.commit()
+            db = AsyncMock()
+            db.exec.side_effect = session.exec
+            db.get.side_effect = session.get
+            with patch("app.database._base.async_object_session", return_value=db):
+                for uid in (10, 20, None):
+                    viewer = session.get(User, uid) if uid else None
+                    single = await get_beatmap(db, 5, viewer, AsyncMock())
+                    lookup = await lookup_beatmap(db, viewer, AsyncMock(), id=5)
+                    batch = await batch_get_beatmaps(db, [5], viewer, AsyncMock())
+                    for result in (single, lookup, *batch["beatmaps"]):
+                        assert result["beatmapset"]["has_favourited"] is (uid == 10)
 
     async def test_v1_beatmaps_eagerly_load_difficulties_and_handle_null_md5(self):
         engine = create_engine("sqlite://")

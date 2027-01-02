@@ -158,10 +158,11 @@ class BeatmapModel(DatabaseModel[BeatmapDict]):
         _session: AsyncSession,
         beatmap: "Beatmap",
         includes: list[str] | None = None,
+        user: "User | None" = None,
     ) -> BeatmapsetDict | None:
         if beatmap.beatmapset is not None:
             return await BeatmapsetModel.transform(
-                beatmap.beatmapset, includes=(includes or []) + Beatmapset.BEATMAPSET_TRANSFORMER_INCLUDES
+                beatmap.beatmapset, user=user, includes=(includes or []) + Beatmapset.BEATMAPSET_TRANSFORMER_INCLUDES
             )
 
     @ondemand

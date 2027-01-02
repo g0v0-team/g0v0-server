@@ -6,7 +6,7 @@
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from typing import Any
 
@@ -15,7 +15,7 @@ from app.database._base import is_duplicate_key
 from app.database.chat import ChatMessage, ChatMessageCounter, ChatMessageModel, MessageType
 from app.database.user import User, UserModel
 from app.dependencies.database import get_redis_message, with_db
-from app.helpers import bg_tasks, safe_json_dumps, scan_keys
+from app.helpers import as_utc, bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
 from sqlalchemy.exc import IntegrityError
@@ -25,7 +25,10 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 MESSAGE_COUNTER = "global_message_id_counter"
 _SYNC_COUNTER = """
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local last_id = math.max(current, tonumber(ARGV[1]))
+if ARGV[3] == 'claim' and current >= tonumber(ARGV[1]) then
+    return 0
+end
+local last_id = math.max(current, tonumber(ARGV[1])) + tonumber(ARGV[2])
 redis.call('SET', KEYS[1], last_id)
 return last_id
 """
@@ -158,23 +161,42 @@ class RedisMessageSystem:
         return [by_id[message_id] for message_id in ids]
 
     async def save_message(self, session: AsyncSession, message: ChatMessage) -> int:
-        """Use the same AUTO_INCREMENT sequence as Realtime and commit before publishing."""
+        """Reserve an ID shared with legacy workers and commit before publishing."""
         channel_id = message.channel_id
         counter, committed = await self._get_counter(session)
-        if counter.last_id > committed:
-            # Legacy workers may have reserved IDs for messages still in the queue.
-            message.message_id = counter.last_id + 1
-            try:
-                async with session.begin_nested():
-                    session.add(message)
-                    await session.flush()
-            except IntegrityError as exc:
-                if not is_duplicate_key(exc):
-                    raise
-                # Realtime already inserted this ID and advanced AUTO_INCREMENT.
-                del message.message_id
-
-        if message.message_id is None:
+        # Normally let MySQL coordinate AUTO_INCREMENT with Realtime. Only jump
+        # ahead explicitly when a legacy reservation is still outstanding.
+        if counter.last_id > committed + 1:
+            message.message_id = counter.last_id
+        retry_floor = None
+        try:
+            async with session.begin_nested() as savepoint:
+                session.add(message)
+                await session.flush()
+                if message.message_id != counter.last_id:
+                    # Realtime advanced AUTO_INCREMENT. Claim the generated ID only
+                    # if no legacy INCR has reached it during the insert.
+                    claimed = await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, message.message_id, 0, "claim")
+                    if not claimed:
+                        retry_floor = message.message_id
+                        await savepoint.rollback()
+        except IntegrityError as exc:
+            if not is_duplicate_key(exc):
+                raise
+            # Realtime may have claimed this ID through AUTO_INCREMENT. Use a current
+            # locking read to see its insert even under MySQL REPEATABLE READ.
+            retry_floor = (
+                await session.exec(
+                    select(col(ChatMessage.message_id))
+                    .order_by(col(ChatMessage.message_id).desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+            ).first() or 0
+        if retry_floor is not None:
+            message.message_id = await self.redis.eval(
+                _SYNC_COUNTER, 1, MESSAGE_COUNTER, max(counter.last_id, retry_floor), 1
+            )
             session.add(message)
             await session.flush()
         message_id = message.message_id
@@ -182,7 +204,7 @@ class RedisMessageSystem:
         await session.commit()
         # The message is durable. A cache failure must not make a caller retry the insert.
         try:
-            await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, message_id)
+            await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, message_id, 0)
             await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
         except Exception as exc:
             logger.warning(f"Failed to update Redis markers for message {message_id}: {exc}")
@@ -191,12 +213,15 @@ class RedisMessageSystem:
     async def _store_to_redis(self, message_id: int, channel_id: int, message_data: ChatMessageDict):
         """Store message to Redis."""
         try:
-            # Store message data as JSON string
-            await self.redis.set(
+            # A pending legacy payload may outlive the Redis counter.
+            stored = await self.redis.set(
                 f"msg:{channel_id}:{message_id}",
                 safe_json_dumps(message_data),
                 ex=604800,  # 7-day expiration
+                nx=True,
             )
+            if not stored:
+                return
 
             # Add to channel message list (sorted by time)
             channel_messages_key = f"channel:{channel_id}:messages"
@@ -354,7 +379,7 @@ class RedisMessageSystem:
                             and existing.content == db_message.content
                             and existing.type == db_message.type
                             and existing.uuid == db_message.uuid
-                            and existing.timestamp.replace(microsecond=0) == db_message.timestamp.replace(microsecond=0)
+                            and self._same_timestamp(existing.timestamp, db_message.timestamp)
                         ):
                             continue
                         new_id = await self.save_message(session, db_message)
@@ -382,6 +407,14 @@ class RedisMessageSystem:
                 logger.error(f"Failed to commit message batch: {e}")
                 await session.rollback()
 
+    @staticmethod
+    def _same_timestamp(stored: datetime, queued: datetime) -> bool:
+        # MySQL DATETIME(0) can round up, while other backends truncate fractional seconds.
+        stored, queued = as_utc(stored), as_utc(queued)
+        if stored == queued or stored == queued.replace(microsecond=0):
+            return True
+        return stored == (queued + timedelta(milliseconds=500)).replace(microsecond=0)
+
     def start(self):
         """Start the system."""
         if not self._running:
@@ -396,17 +429,19 @@ class RedisMessageSystem:
     async def _warm_message_counter(self):
         try:
             async with with_db() as session:
-                await self._get_counter(session)
+                await self._get_counter(session, reserve=False)
                 await session.commit()
         except Exception as e:
             logger.error(f"Failed to initialize message counter: {e}")
 
-    async def _get_counter(self, session: AsyncSession) -> tuple[ChatMessageCounter, int]:
+    async def _get_counter(self, session: AsyncSession, *, reserve: bool = True) -> tuple[ChatMessageCounter, int]:
         counter = (
             await session.exec(select(ChatMessageCounter).where(ChatMessageCounter.id == 1).with_for_update())
         ).one()
         committed = (await session.exec(select(func.max(ChatMessage.message_id)))).one() or 0
-        counter.last_id = await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, max(counter.last_id, committed))
+        counter.last_id = await self.redis.eval(
+            _SYNC_COUNTER, 1, MESSAGE_COUNTER, max(counter.last_id, committed), int(reserve)
+        )
         return counter, committed
 
     async def _cleanup_redis_keys(self):

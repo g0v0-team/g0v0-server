@@ -1,5 +1,7 @@
 import asyncio
+from datetime import datetime
 from functools import partialmethod
+import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -16,7 +18,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.notification import TeamApplicationStore
     from app.router.notification.banchobot import bot
     from app.router.notification.message import PMReq, create_new_pm
-    from app.router.notification.server import ChatServer, _listen_stop
+    from app.router.notification.server import ChatServer, _listen_stop, chat_websocket
     from app.service.redis_message_system import MESSAGE_COUNTER, RedisMessageSystem
 
 
@@ -95,6 +97,113 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
         await server.send_event(7, {"event": "new", "data": None})
         assert send.await_count == 2
 
+    async def test_disconnected_socket_cannot_join_more_channels_during_login(self):
+        server = ChatServer()
+        server._subscribed = True
+        public = ChatChannel(channel_id=1, channel_name="chat", type=ChannelType.PUBLIC, description="")
+        room = ChatChannel(channel_id=2, channel_name="mp_2", type=ChannelType.MULTIPLAYER, description="")
+        session = AsyncMock()
+        session.exec.side_effect = [Mock(first=lambda: public), Mock(all=lambda: [room])]
+
+        async def factory():
+            yield session
+
+        receive = AsyncMock(
+            side_effect=[
+                {"type": "websocket.connect"},
+                {"type": "websocket.receive", "text": '{"event":"chat.start"}'},
+                {"type": "websocket.disconnect", "code": 1000},
+            ]
+        )
+        socket = WebSocket({"type": "websocket"}, receive, AsyncMock(side_effect=[None, OSError()]))
+        with (
+            patch("app.router.notification.server.server", server),
+            patch("app.router.notification.server._validate_token", return_value=(User(id=7), Mock(id=10))),
+            patch("app.router.notification.server.LoginSessionService.get_state", return_value=Mock()),
+            patch.object(ChatChannelModel, "transform", return_value={"channel_id": 1}),
+        ):
+            await chat_websocket(socket, factory, token=None, access_token=None, authorization="Bearer test")
+        assert not server.connect_client
+        assert not server.channels
+
+    async def test_replaying_rounded_mysql_timestamp_does_not_create_a_second_message(self):
+        system = RedisMessageSystem()
+        system.redis = AsyncMock()
+        system.redis.get.return_value = json.dumps(
+            {
+                "channel_id": 5,
+                "sender_id": 7,
+                "content": "test",
+                "timestamp": "2027-01-02T16:44:05.750",
+                "type": "plain",
+            }
+        )
+        session = AsyncMock(spec=AsyncSession)
+        session.get.return_value = ChatMessage(
+            message_id=27, channel_id=5, sender_id=7, content="test", timestamp=datetime(2027, 1, 2, 16, 44, 6)
+        )
+        with (
+            patch("app.service.redis_message_system.with_db") as db,
+            patch.object(system, "save_message", return_value=28) as save,
+        ):
+            db.return_value.__aenter__.return_value = session
+            await system._process_message_batch(["5:27"])
+        save.assert_not_awaited()
+        session.add.assert_not_called()
+
+    async def test_legacy_worker_reserves_a_distinct_id_before_sql_flush(self):
+        await self.check_legacy_reservation(auto_id=26, expected_id=26)
+        await self.check_legacy_reservation(auto_id=27, expected_id=28)
+
+    async def check_legacy_reservation(self, auto_id: int, expected_id: int):
+        system = RedisMessageSystem()
+        system.redis = AsyncMock()
+        session = AsyncMock(spec=AsyncSession)
+        counter = ChatMessageCounter(id=1, last_id=25)
+        session.exec.side_effect = [Mock(one=lambda: counter), Mock(one=lambda: 25)]
+        current = 25
+        payloads = {}
+
+        def sync(_script, _num_keys, _key, floor, reserve=0, claim=None):
+            nonlocal current
+            if claim and current >= floor:
+                return 0
+            current = max(current, floor) + reserve
+            return current
+
+        def flush():
+            nonlocal current
+            message = session.add.call_args.args[0]
+            if message.message_id is None:
+                current += 1  # Legacy INCR before the new worker commits.
+                payloads[f"msg:5:{current}"] = "pending"
+                message.message_id = auto_id
+
+        def store(key, value, *, nx=False, **_kwargs):
+            if nx and key in payloads:
+                return None
+            payloads[key] = value
+            return True
+
+        session.flush.side_effect = flush
+        system.redis.eval.side_effect = sync
+        system.redis.set.side_effect = store
+        system.redis.type.return_value = "none"
+        with (
+            patch("app.service.redis_message_system.with_db") as db,
+            patch.object(UserModel, "transform", return_value={"id": 7}),
+        ):
+            db.return_value.__aenter__.return_value = session
+            response = await system.send_message(5, User(id=7), "new")
+        assert response["message_id"] == expected_id
+        assert payloads.get("msg:5:27") == "pending"
+        assert json.loads(payloads[f"msg:5:{expected_id}"])["content"] == "new"
+        if auto_id == 27:
+            session.begin_nested.return_value.__aenter__.return_value.rollback.assert_awaited_once()
+        # An earlier reservation may survive a lost Redis counter.
+        await system._store_to_redis(27, 5, response)
+        assert payloads["msg:5:27"] == "pending"
+
     async def test_counter_recovers_unpersisted_reservations_across_workers(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -115,10 +224,12 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
             first.redis = second.redis = AsyncMock()
             current = 30
 
-            def sync(_script, _num_keys, key, floor):
+            def sync(_script, _num_keys, key, floor, reserve, claim=None):
                 nonlocal current
                 assert key == MESSAGE_COUNTER
-                current = max(current, floor)
+                if claim and current >= floor:
+                    return 0
+                current = max(current, floor) + reserve
                 return current
 
             first.redis.eval.side_effect = sync
@@ -146,12 +257,13 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
     async def test_counter_does_not_publish_an_uncommitted_id(self):
         system = RedisMessageSystem()
         system.redis = AsyncMock()
-        system.redis.eval.return_value = 25
+        system.redis.eval.return_value = 26
         session = AsyncMock(spec=AsyncSession)
         counter = ChatMessageCounter(id=1, last_id=25)
         session.exec.side_effect = [Mock(one=Mock(return_value=counter)), Mock(one=Mock(return_value=25))]
         session.commit.side_effect = ConnectionError("unavailable")
         msg = ChatMessage(channel_id=5, sender_id=7, content="test")
+        session.flush.side_effect = lambda: setattr(msg, "message_id", 26)
         results = await asyncio.gather(system.save_message(session, msg), return_exceptions=True)
         assert isinstance(results[0], ConnectionError)
         system.redis.set.assert_not_awaited()
@@ -164,7 +276,7 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
         user = User(id=7, username="sender")
         system = RedisMessageSystem()
         system.redis = AsyncMock()
-        system.redis.eval.side_effect = lambda _script, _n, _key, floor: floor
+        system.redis.eval.side_effect = lambda _script, _n, _key, floor, reserve: floor + reserve
         system.redis.type.return_value = "none"
         counter = ChatMessageCounter(id=1, last_id=0)
         values = (counter, 0, counter, 1, counter, 2)

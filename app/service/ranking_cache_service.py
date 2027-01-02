@@ -17,6 +17,7 @@ from app.log import logger
 from app.models.score import GameMode
 
 from redis.asyncio import Redis
+from sqlalchemy import case
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -391,21 +392,37 @@ class RankingCacheService:
             # Cache statistics
             await self.cache_stats(ruleset, type, stats, country)
 
-            # Paginated data caching
-            for page in range(1, max_pages + 1):
+            # Keep page boundaries stable across commits, even if a player moves up mid-refresh.
+            user_id = col(UserStatistics.user_id)
+            ordered_ids = (
+                await session.exec(
+                    select(user_id)
+                    .where(eligible)
+                    .order_by(order_by, user_id)
+                    .limit(max_pages * USER_RANKING_PAGE_SIZE)
+                )
+            ).all()
+            if not ordered_ids:
+                await session.commit()
+                return
+
+            for start in range(0, len(ordered_ids), USER_RANKING_PAGE_SIZE):
+                page = start // USER_RANKING_PAGE_SIZE + 1
+                page_ids = ordered_ids[start : start + USER_RANKING_PAGE_SIZE]
                 try:
+                    positions = {uid: index for index, uid in enumerate(page_ids)}
                     statistics_list = await session.exec(
                         select(UserStatistics)
-                        .where(eligible)
-                        .order_by(order_by)
-                        .limit(USER_RANKING_PAGE_SIZE)
-                        .offset(USER_RANKING_PAGE_SIZE * (page - 1))
+                        .where(eligible, user_id.in_(page_ids))
+                        .order_by(case(positions, value=user_id))
                     )
 
                     statistics_data = statistics_list.all()
-                    if not statistics_data:
+                    if len(statistics_data) != len(page_ids):
+                        # A player became ineligible. Let live requests rebuild the affected page.
+                        await self.redis.unlink(self._get_cache_key(ruleset, type, country, page))
                         await session.commit()
-                        break  # No more data
+                        continue
 
                     # Serialize user.team before commit expires the ORM objects.
                     ranking_data = await self._build_ranking_page(statistics_data, include, country)
@@ -413,7 +430,7 @@ class RankingCacheService:
                     await session.commit()
 
                     # Add delay to avoid database overload
-                    if page < max_pages:
+                    if start + USER_RANKING_PAGE_SIZE < len(ordered_ids):
                         await asyncio.sleep(0.1)
 
                 except Exception as e:

@@ -466,7 +466,11 @@ async def get_user_ranking(
     total_count = total_count_result.one()
 
     statistics_list = await session.exec(
-        select(UserStatistics).where(eligible).order_by(order_by).limit(USER_RANKING_PAGE_SIZE).offset(offset)
+        select(UserStatistics)
+        .where(eligible)
+        .order_by(order_by, col(UserStatistics.user_id))
+        .limit(USER_RANKING_PAGE_SIZE)
+        .offset(offset)
     )
 
     # Transform to response format

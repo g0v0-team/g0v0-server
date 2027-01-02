@@ -525,8 +525,11 @@ async def chat_websocket(
         server.connect(user_id, websocket)
         # Use explicit query to avoid lazy loading
         db_channel = (await session.exec(select(ChatChannel).where(ChatChannel.channel_id == 1))).first()
-        if db_channel is not None:
+        if db_channel is not None and server.connect_client.get(user_id) is websocket:
             await server.join_channel(user, db_channel)
+
+        if server.connect_client.get(user_id) is not websocket:
+            return
 
         from app.database.room import Room
         from app.database.room_participated_user import RoomParticipatedUser
@@ -544,6 +547,9 @@ async def chat_websocket(
             )
         ).all()
         for room_channel in room_channels:
+            if server.connect_client.get(user_id) is not websocket:
+                return
             await server.join_channel(user, room_channel)
 
-        await _listen_stop(websocket, user_id)
+        if server.connect_client.get(user_id) is websocket:
+            await _listen_stop(websocket, user_id)

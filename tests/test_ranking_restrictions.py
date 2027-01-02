@@ -170,6 +170,27 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
             result = await ranking.get_user_ranking(self.db, BackgroundTasks(), mode, "performance", None, None, 2)
         assert result == {"ranking": [{"user_id": 4}], "total": 51}
 
+    async def test_rank_changes_between_pages_do_not_duplicate_or_skip_players(self):
+        mode = GameMode.OSU
+        cache = RankingCacheService(mock_redis({}))
+        for uid in range(10, 58):
+            self.conn.exec_driver_sql("INSERT INTO lazer_users VALUES (?, 'US')", (uid,))
+            self.conn.exec_driver_sql("INSERT INTO lazer_user_statistics VALUES (?,'OSU',?,?,1)", (uid, uid, uid))
+
+        def commit():
+            if self.db.commit.await_count == 1:
+                self.conn.exec_driver_sql("UPDATE lazer_user_statistics SET pp=1000 WHERE user_id=10")
+            self.conn.commit()
+
+        self.db.commit.side_effect = commit
+        with patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}):
+            await cache.refresh_ranking_cache(self.db, mode, "performance", max_pages=2)
+        first = await cache.get_cached_ranking(mode, "performance", page=1)
+        second = await cache.get_cached_ranking(mode, "performance", page=2)
+        assert first
+        assert second
+        assert [entry["user_id"] for entry in first + second] == [3, 4, 5, *range(57, 9, -1)]
+
     async def test_failed_ranking_page_rolls_back_before_next_page(self):
         redis = mock_redis({})
         cache = RankingCacheService(redis)
@@ -184,7 +205,12 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
         redis.set.side_effect = write
         self.db.rollback.side_effect = lambda: events.append("rollback")
         self.db.commit.side_effect = lambda: events.append("commit")
-        self.db.exec.side_effect = [Mock(one=lambda: 51), Mock(all=lambda: [3]), Mock(all=lambda: [4])]
+        self.db.exec.side_effect = [
+            Mock(one=lambda: 51),
+            Mock(all=lambda: list(range(1, 52))),
+            Mock(all=lambda: list(range(1, 51))),
+            Mock(all=lambda: [51]),
+        ]
         with (
             patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}),
             patch("app.service.ranking_cache_service.asyncio.sleep"),
