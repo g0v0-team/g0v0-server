@@ -13,6 +13,7 @@ from .definition import (
     get_speed_rate,
     init_mods,
     mod_to_save,
+    normalize_direct_rate,
 )
 from .legacy import (
     API_MOD_TO_LEGACY,
@@ -58,4 +59,5 @@ __all__ = [
     "mods_can_get_pp",
     "mods_can_get_pp_vanilla",
     "mods_to_int",
+    "normalize_direct_rate",
 ]

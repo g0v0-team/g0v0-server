@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from app.config import settings
 
-from .mods import API_MODS, APIMod
+from .mods import API_MODS, APIMod, normalize_direct_rate
 
 from pydantic import BaseModel, Field, ValidationInfo, field_serializer, field_validator
 
@@ -361,7 +361,8 @@ class SoloScoreSubmissionInfo(BaseModel):
                 raise ValueError(f"Invalid mod: {mod['acronym']}")
             incompatible_mods.add(mod["acronym"])
             incompatible_mods.update(setting_mods["IncompatibleMods"])
-        return mods
+        # Store a number for every consumer, including multiplier and playtime.
+        return [normalize_direct_rate(mod) for mod in mods]
 
     @field_serializer("statistics", "maximum_statistics", when_used="json")
     def serialize_statistics(self, v):

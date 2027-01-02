@@ -62,6 +62,7 @@ from app.models.events.score import (
     SoloScoreCreatedEvent,
     SoloScoreSubmittedEvent,
 )
+from app.models.mods import normalize_direct_rate
 from app.models.playlist import WinCondition
 from app.models.room import RoomCategory, RoomSource
 from app.models.score import (
@@ -121,6 +122,7 @@ async def submit_score(
     room_id: int | None = None,
     playlist_id: int | None = None,
     beatmap_id: int | None = None,
+    win_condition: WinCondition | None = None,
 ):
     """Submit a score using a score token.
 
@@ -133,6 +135,7 @@ async def submit_score(
         redis: Redis connection.
         room_id: Required room for a playlist submission, if any.
         playlist_id: Required playlist item for a playlist submission, if any.
+        win_condition: Criterion for the playlist item's best result.
         beatmap_id: Required path beatmap for a solo submission, if any.
 
     Returns:
@@ -214,7 +217,9 @@ async def submit_score(
         db.add(ScoreProcessingJob(score_id=score.id, stage="achievements"))
         if room_id is not None and playlist_id is not None and room is not None:
             is_realtime = room.category == RoomCategory.REALTIME
-            await process_playlist_best_score(room_id, playlist_id, user_id, score, is_realtime, db)
+            await process_playlist_best_score(
+                room_id, playlist_id, user_id, score, is_realtime, db, win_condition=win_condition
+            )
             if (
                 room.category == RoomCategory.DAILY_CHALLENGE
                 and room.host_id == BANCHOBOT_ID
@@ -1105,7 +1110,12 @@ async def submit_playlist_score(
         submitted_mod = submitted_mods.get(required_mod["acronym"])
         if submitted_mod is None:
             raise RequestError(ErrorType.REQUIRED_MODS_MISSING)
-        required_settings = required_mod.get("settings") or {}
+        # Older playlist configurations may store fixed rates as strings.
+        # Compare the same normalized values used by score submissions.
+        try:
+            required_settings = normalize_direct_rate(required_mod).get("settings") or {}
+        except ValueError as exc:
+            raise RequestError(ErrorType.REQUIRED_MODS_MISSING) from exc
         if required_settings:
             submitted_settings = submitted_mod.get("settings") or {}
             if any(k not in submitted_settings or submitted_settings[k] != v for k, v in required_settings.items()):
@@ -1119,6 +1129,7 @@ async def submit_playlist_score(
         redis,
         room_id=room_id,
         playlist_id=playlist_id,
+        win_condition=item.win_condition,
     )
 
 

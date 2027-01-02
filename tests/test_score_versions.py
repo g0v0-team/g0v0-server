@@ -30,6 +30,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
         APIMod,
         get_available_mods,
         get_mod_multiplier_calculator,
+        get_speed_rate,
         init_mods,
         mods_can_get_pp,
         performance,
@@ -293,6 +294,8 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
                     if accepted:
                         await submit_playlist_score(*args)
                         submit.assert_awaited_once()
+                        assert submit.await_args is not None
+                        assert submit.await_args.kwargs["win_condition"] == condition
                     else:
                         with self.assertRaises(RequestError):  # noqa: PT027
                             await submit_playlist_score(*args)
@@ -548,3 +551,77 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
         assert [event[0] for event in trace.mock_calls] == ["lock", "merge", "flush", "commit"] * 2
         storage.delete_file.assert_not_awaited()
         assert cache.invalidate_beatmap_lookup_cache.await_count == 2
+
+    async def test_fixed_rate_submission_normalizes_numeric_strings_for_all_consumers(self):
+        for acronym, speed in (("DT", 1.5), ("NC", 1.5), ("HT", 0.75), ("DC", 0.75)):
+            for version in ("SV1", "SV2"):
+                with self.subTest(acronym=acronym, version=version):
+                    factors = []
+                    for value in (speed, str(speed)):
+                        info = submission([], 1000000, 1000000)
+                        info = SoloScoreSubmissionInfo.model_validate(
+                            {
+                                **info.model_dump(),
+                                "mods": [
+                                    {"acronym": version},
+                                    {"acronym": acronym, "settings": {"speed_change": value}},
+                                ],
+                            }
+                        )
+                        assert isinstance(info.mods[1].get("settings", {}).get("speed_change"), (int, float))
+                        assert get_speed_rate(info.mods) == speed
+                        score = Score(gamemode=GameMode.OSU, mods=info.mods, started_at=datetime.now(UTC))
+                        factors.append(get_mod_multiplier_calculator(score, self.beatmap).calculate())
+                        if version == "SV2":
+                            info.total_score = round(1000000 * factors[-1])
+                            result = await self.submit(info)
+                            assert result.total_score == info.total_score
+                    assert factors[0] == factors[1]
+
+    def test_fixed_rate_submission_rejects_incompatible_settings(self):
+        for acronym in ("DT", "NC", "HT", "DC"):
+            for value in ("invalid", True, 0, -1, "NaN", "Infinity"):
+                with self.subTest(acronym=acronym, value=value):
+                    info = submission([], 1000000, 1000000)
+                    with self.assertRaises(ValidationError):  # noqa: PT027
+                        SoloScoreSubmissionInfo.model_validate(
+                            {
+                                **info.model_dump(),
+                                "mods": [{"acronym": "SV2"}, {"acronym": acronym, "settings": {"speed_change": value}}],
+                            }
+                        )
+
+    async def test_playlist_required_fixed_rate_matches_legacy_numeric_string(self):
+        user = AsyncMock()
+        user.is_restricted.return_value = False
+        session = AsyncMock(spec=AsyncSession)
+        session.exec.return_value = Mock()
+        item = Playlist(
+            id=1,
+            room_id=1,
+            beatmap_id=1,
+            owner_id=1,
+            ruleset_id=0,
+            required_mods=[{"acronym": "SV2"}, {"acronym": "DT", "settings": {"speed_change": "1.5"}}],
+            win_condition=WinCondition.SCORE,
+        )
+        session.exec.return_value.first.return_value = item
+        for rate, accepted in ((1.5, True), ("1.5", True), (1.2, False)):
+            with self.subTest(rate=rate):
+                info = submission([], 1000000, 1000000)
+                info = SoloScoreSubmissionInfo.model_validate(
+                    {
+                        **info.model_dump(),
+                        "mods": [{"acronym": "SV2"}, {"acronym": "DT", "settings": {"speed_change": rate}}],
+                    }
+                )
+                with patch("app.router.v2.score.submit_score", new_callable=AsyncMock) as submit:
+                    args = (Mock(), session, 1, 1, 42, info, user, AsyncMock())
+                    if accepted:
+                        await submit_playlist_score(*args)
+                        submit.assert_awaited_once()
+                    else:
+                        with self.assertRaises(RequestError):  # noqa: PT027
+                            await submit_playlist_score(*args)
+                        submit.assert_not_awaited()
+        assert item.required_mods[1].get("settings", {}).get("speed_change") == "1.5"

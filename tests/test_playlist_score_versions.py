@@ -37,6 +37,10 @@ class TestPlaylistScoreVersions(IsolatedAsyncioTestCase):
             (["SV2"], ["HD"], WinCondition.SCORE, True),
             ([], ["HD"], WinCondition.SCORE, True),
             ([], ["SV1"], WinCondition.ACCURACY, True),
+            ([], ["SV2"], WinCondition.COMBO, True),
+            ([], ["SV1"], WinCondition.PP, True),
+            *[(["SV1", "SV2"], [], condition, False) for condition in WinCondition],
+            (["SV1", "SV2"], [], None, False),
         ):
             with self.subTest(required=required, allowed=allowed, condition=condition):
                 item = PlaylistItem(

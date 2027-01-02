@@ -4,9 +4,10 @@ import asyncio
 from datetime import timedelta
 
 from app.config import settings
-from app.database import Beatmap, Room, Score, ScoreProcessingJob, ScoreToken, User
+from app.database import Beatmap, Playlist, Room, Score, ScoreProcessingJob, ScoreToken, User
 from app.database.achievement import process_achievements
 from app.database.item_attempts_count import ItemAttemptsCount
+from app.database.playlist_best_score import refresh_pp_playlist_best_score
 from app.database.score import calculate_playtime, process_user
 from app.database.score_processing import score_job_now
 from app.dependencies.database import get_redis, with_db
@@ -15,6 +16,7 @@ from app.helpers import as_utc, bg_tasks, utcnow
 from app.log import log
 from app.models.events.score import ScoreProcessedEvent
 from app.models.notification import UserAchievementUnlock
+from app.models.playlist import WinCondition
 from app.models.room import RoomCategory
 from app.plugins import hub
 from app.service.user_cache_service import refresh_user_cache_background
@@ -76,9 +78,15 @@ async def process_score_job(score_id: int, stage: str) -> None:
                     )
                     room = await session.get(Room, score.room_id) if score.room_id is not None else None
                     if room is not None:
-                        await ItemAttemptsCount.get_or_create(
-                            room.id, user_id, session, include_failed=room.category == RoomCategory.REALTIME
+                        is_realtime = room.category == RoomCategory.REALTIME
+                        item = (
+                            await session.get(Playlist, score.playlist_item_id)
+                            if score.playlist_item_id is not None
+                            else None
                         )
+                        if item is not None and item.room_id == room.id and item.win_condition == WinCondition.PP:
+                            await refresh_pp_playlist_best_score(room.id, item.id, user_id, is_realtime, session)
+                        await ItemAttemptsCount.get_or_create(room.id, user_id, session, include_failed=is_realtime)
                 session.add(ScoreProcessingJob(score_id=score_id, stage="notification"))
             elif stage == "achievements":
                 # Some medals depend on the play count and PP written by statistics.
