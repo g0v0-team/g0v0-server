@@ -12,7 +12,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.mods import API_MODS, init_mods
     from app.models.playlist import PlaylistItem, WinCondition
     from app.models.room import MatchType, QueueMode, RoomCategory, RoomStatus
-    from app.router.lio import _coerce_playlist_item, _validate_playlist_items
+    from app.router.lio import _coerce_playlist_item, _validate_playlist_items, create_multiplayer_room
     from app.service.room import add_playlists_to_room, create_playlist_room, create_playlist_room_from_api
 
 
@@ -113,3 +113,53 @@ class TestPlaylistScoreVersions(IsolatedAsyncioTestCase):
             _validate_playlist_items([_coerce_playlist_item(item, 0, 1)])
         item["win_condition"] = "1"
         _validate_playlist_items([_coerce_playlist_item(item, 0, 1)])
+
+    async def test_lio_rejects_incompatible_playlist_before_any_room_or_chat_side_effects(self):
+        room_data = {
+            "user_id": 1,
+            "initial_playlist": [{"beatmap_id": 2, "ruleset_id": 0}],
+            "playlist": [{"beatmap_id": 3, "ruleset_id": 0, "allowed_mods": [{"acronym": "SV1"}]}],
+        }
+        db = AsyncMock(spec=AsyncSession)
+        db.get.return_value = Mock()
+        with (
+            patch("app.router.lio._create_room", new_callable=AsyncMock) as create,
+            patch("app.router.lio._ensure_room_chat_channel", new_callable=AsyncMock) as channel,
+            patch("app.router.lio.server.batch_join_channel", new_callable=AsyncMock) as join,
+            patch("app.router.lio.DBPlaylist.add_to_db", new_callable=AsyncMock) as insert_item,
+        ):
+            create.return_value = (Mock(id=7), 1)
+            with self.assertRaises(RequestError):  # noqa: PT027
+                await create_multiplayer_room(room_data, db)
+            create.assert_not_awaited()
+            channel.assert_not_awaited()
+            join.assert_not_awaited()
+            insert_item.assert_not_awaited()
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()
+
+    async def test_lio_persists_prepared_initial_and_legacy_items(self):
+        room_data = {
+            "user_id": 1,
+            "initial_playlist": [{"beatmap_id": 2, "ruleset_id": 0, "owner_id": 0}],
+            "playlist": [{"beatmap_id": 3, "ruleset_id": 0, "required_mods": [{"acronym": "SV1"}]}],
+        }
+        db = AsyncMock(spec=AsyncSession)
+        db.get.return_value = Mock()
+        with (
+            patch("app.router.lio._create_room", new_callable=AsyncMock) as create,
+            patch("app.router.lio._ensure_room_chat_channel", new_callable=AsyncMock),
+            patch("app.router.lio.server.batch_join_channel", new_callable=AsyncMock) as join,
+            patch("app.router.lio.DBPlaylist.add_to_db", new_callable=AsyncMock) as insert_item,
+        ):
+            create.return_value = Mock(id=7)
+            assert await create_multiplayer_room(room_data, db) == 7
+            create.assert_awaited_once_with(db, room_data, 1)
+            join.assert_awaited_once()
+            items = [call.args[0] for call in insert_item.await_args_list]
+            assert [item.beatmap_id for item in items] == [2, 3]
+            assert [item.owner_id for item in items] == [1, 1]
+            assert [item.playlist_order for item in items] == [0, 1]
+            assert items[1].required_mods == [{"acronym": "SV1"}]
+            for item_call in insert_item.await_args_list:
+                assert item_call.kwargs == {"room_id": 7, "session": db}
