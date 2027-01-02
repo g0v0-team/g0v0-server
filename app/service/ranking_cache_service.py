@@ -603,6 +603,8 @@ class RankingCacheService:
             for prefix in (
                 f"ranking:{mode}:performance:",
                 f"ranking:stats:{mode}:performance",
+                f"ranking:{mode}:score:",
+                f"ranking:stats:{mode}:score",
                 f"country_ranking:{mode}:",
                 f"team_ranking:{mode}:",
                 f"top_scores:{mode}:",

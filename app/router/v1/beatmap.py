@@ -23,7 +23,7 @@ from app.models.score import GameMode
 from .router import AllStrModel, router
 
 from fastapi import Query
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -208,21 +208,18 @@ class V1Beatmap(AllStrModel):
 async def _get_mapper_or_recent_beatmaps(
     session: Database, user: str | None, user_type: str | None, since: datetime | None, limit: int
 ) -> list[Beatmap]:
-    query = select(Beatmapset).options(selectinload(Beatmapset.beatmaps))
+    query = select(Beatmap).join(Beatmapset).options(contains_eager(Beatmap.beatmapset))
     if user is not None:
         where = Beatmapset.user_id == user if user_type == "id" or user.isdigit() else Beatmapset.creator == user
         query = query.where(where)
     elif since is not None:
-        query = query.where(col(Beatmapset.ranked_date) > since).limit(limit)
+        query = query.where(col(Beatmapset.ranked_date) > since).order_by(col(Beatmapset.ranked_date))
     else:
         return []
 
-    beatmaps: list[Beatmap] = []
-    for beatmapset in (await session.exec(query)).all():
-        if len(beatmaps) >= limit:
-            break
-        beatmaps.extend(beatmapset.beatmaps[: limit - len(beatmaps)])
-    return beatmaps
+    # Keep each set's difficulties together before applying the map limit.
+    query = query.order_by(col(Beatmapset.id), col(Beatmap.id)).limit(limit)
+    return list((await session.exec(query)).all())
 
 
 async def _format_beatmap(session: Database, beatmap: Beatmap, redis: Redis, fetcher: Fetcher, mods: int) -> V1Beatmap:

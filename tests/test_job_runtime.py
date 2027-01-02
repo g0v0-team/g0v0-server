@@ -165,6 +165,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                         "user:100": "other",
                         "v1_user:100": "other",
                         "ranking:taiko:performance:page:1": "other",
+                        "ranking:stats:taiko:score:JP": "other",
                     }
                     storage.update(unaffected)
                     for key in (
@@ -175,6 +176,10 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                         "user:10:scores:best:limit:100",
                         "ranking:osu:performance:page:1",
                         "ranking:stats:osu:performance:JP",
+                        "ranking:osu:score:page:1",
+                        "ranking:osu:score:JP:page:2",
+                        "ranking:stats:osu:score",
+                        "ranking:stats:osu:score:JP",
                         "country_ranking:stats:osu",
                         "team_ranking:osu:page:1",
                         "top_scores:osu:page:1",

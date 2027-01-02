@@ -87,6 +87,24 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     assert cached == {"total": len(expected), "ranking": [{"user_id": uid} for uid in expected]}
                     assert live == cached
 
+    async def test_nonempty_page_beyond_cached_total_rechecks_eligible_players(self):
+        redis = mock_redis({})
+        cache = RankingCacheService(redis)
+        mode = GameMode.OSU
+        await cache.cache_stats(mode, "score", {"total": 0}, "US")
+        await cache.cache_ranking(mode, "score", [{"user_id": 1}], "US")
+        tasks = BackgroundTasks()
+        with (
+            patch.object(ranking, "get_redis", return_value=redis),
+            patch.object(ranking, "get_ranking_cache_service", return_value=cache),
+            patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}),
+        ):
+            result = await ranking.get_user_ranking(self.db, tasks, mode, "score", None, "US")
+            await tasks()
+        assert result == {"ranking": [{"user_id": 5}, {"user_id": 3}], "total": 2}
+        assert await cache.get_cached_ranking(mode, "score", "US") == result["ranking"]
+        assert await cache.get_cached_stats(mode, "score", "US") == {"total": 2}
+
     async def test_shrinking_ranking_evicts_only_obsolete_pages(self):
         redis = mock_redis({})
         cache = RankingCacheService(redis)
@@ -103,12 +121,14 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
         assert await cache.get_cached_ranking(mode, "score", "US", 2) == [{"user_id": 3}]
         # A page cached by an on-demand request can exceed the scheduled refresh depth.
         await cache.cache_ranking(mode, "score", [{"user_id": 4}], "JP", 3)
+        self.db.exec.reset_mock()
         with (
             patch.object(ranking, "get_redis", return_value=redis),
             patch.object(ranking, "get_ranking_cache_service", return_value=cache),
         ):
             result = await ranking.get_user_ranking(self.db, BackgroundTasks(), mode, "score", None, "JP", 3)
         assert result == {"ranking": [], "total": 0}
+        self.db.exec.assert_awaited()
 
     async def test_refresh_evicts_on_demand_page_containing_newly_restricted_player(self):
         redis = mock_redis({})

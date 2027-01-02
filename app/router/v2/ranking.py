@@ -443,11 +443,9 @@ async def get_user_ranking(
     cached_stats = await cache_service.get_cached_stats(ruleset, sort, country)
 
     offset = USER_RANKING_PAGE_SIZE * (page - 1)
-    if cached_data and cached_stats and "total" in cached_stats:
-        total = cached_stats["total"]
-        if offset >= total:
-            return {"ranking": [], "total": total}
-        return {"ranking": cached_data, "total": total}
+    # A nonempty page beyond the cached total needs a fresh count and page.
+    if cached_data and cached_stats and "total" in cached_stats and offset < cached_stats["total"]:
+        return {"ranking": cached_data, "total": cached_stats["total"]}
 
     # Cache miss, query from database
     eligible = ranking_filter(ruleset, country)

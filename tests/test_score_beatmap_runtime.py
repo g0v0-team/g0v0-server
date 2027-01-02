@@ -70,56 +70,65 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
             connection.exec_driver_sql("CREATE TABLE favourite_beatmapset (id INTEGER, beatmapset_id INTEGER)")
         now = datetime(2026, 1, 1, tzinfo=UTC)
         with Session(engine) as session:
-            session.add(
-                Beatmapset(
-                    id=1,
-                    artist="a",
-                    artist_unicode="a",
-                    covers=None,
-                    creator="creator",
-                    preview_url="",
-                    title="x",
-                    title_unicode="x",
-                    user_id=5,
-                    video=False,
-                    last_updated=now,
-                    submitted_date=now,
-                    ranked_date=now,
-                    beatmap_status=BeatmapRankStatus.RANKED,
-                )
-            )
-            for bid in (10, 11):
+            for sid, ranked_date, ids in ((1, now.replace(day=2), (10, 11)), (2, now, (5, 6))):
                 session.add(
-                    Beatmap(
-                        id=bid,
-                        beatmapset_id=1,
+                    Beatmapset(
+                        id=sid,
+                        artist="a",
+                        artist_unicode="a",
+                        covers=None,
+                        creator="creator",
+                        preview_url="",
+                        title="x",
+                        title_unicode="x",
                         user_id=5,
-                        mode=GameMode.TAIKO,
-                        total_length=100,
-                        version=str(bid),
-                        url="url",
-                        checksum=None,
+                        video=False,
                         last_updated=now,
+                        submitted_date=now,
+                        ranked_date=ranked_date,
                         beatmap_status=BeatmapRankStatus.RANKED,
                     )
                 )
+                for bid in ids:
+                    session.add(
+                        Beatmap(
+                            id=bid,
+                            beatmapset_id=sid,
+                            user_id=5,
+                            mode=GameMode.TAIKO,
+                            total_length=100,
+                            version=str(bid),
+                            url="url",
+                            checksum=None,
+                            last_updated=now,
+                            beatmap_status=BeatmapRankStatus.RANKED,
+                        )
+                    )
             session.commit()
+
+        fetched = []
 
         def execute(query):
             # Detaching rows makes any implicit relationship query fail.
             with Session(engine) as session:
                 rows = session.exec(query).all()
+                if query.column_descriptions[0]["expr"] is Beatmap:
+                    fetched.append(len(rows))
                 return Mock(all=Mock(return_value=rows), one=Mock(return_value=rows[0]))
 
         db = AsyncMock()
         db.exec.side_effect = execute
-        for user, since in (("creator", None), (None, datetime(2025, 1, 1, tzinfo=UTC))):
-            result = await get_beatmaps(db, AsyncMock(), AsyncMock(), user=user, since=since)
-            assert {row.beatmap_id for row in result} == {10, 11}
-            assert all(row.file_md5 == "" for row in result)
-            limited = await get_beatmaps(db, AsyncMock(), AsyncMock(), user=user, since=since, limit=1)
-            assert len(limited) == 1
-            assert limited[0].beatmap_id == result[0].beatmap_id
+        for user, since, expected in (
+            ("creator", None, [10, 11, 5, 6]),
+            ("5", None, [10, 11, 5, 6]),
+            (None, datetime(2025, 1, 1, tzinfo=UTC), [5, 6, 10, 11]),
+        ):
+            for limit in (1, 3, 4):
+                fetched.clear()
+                result = await get_beatmaps(db, AsyncMock(), AsyncMock(), user=user, since=since, limit=limit)
+                assert [row.beatmap_id for row in result] == expected[:limit]
+                assert fetched == [limit]
+                assert all(row.file_md5 == "" for row in result)
 
     async def test_failed_import_rolls_back_set_and_requested_difficulty(self):
         engine = create_engine("sqlite://")
