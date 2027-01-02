@@ -25,6 +25,7 @@ from app.database.beatmap import Beatmap, calculate_beatmap_attributes, clear_ca
 from app.database.best_scores import BestScore
 from app.database.score import (
     Score,
+    build_best_scores,
     calculate_playtime,
     calculate_total_score,
     calculate_user_pp,
@@ -872,32 +873,6 @@ async def recalc_score_pp(
 
     logger.warning(f"Failed to recalculate pp for score {score.id} after multiple attempts")
     return None
-
-
-def build_best_scores(user_id: int, gamemode: GameMode, scores: list[Score]) -> list[BestScore]:
-    best_per_map: dict[int, BestScore] = {}
-    for score in scores:
-        if not score.passed:
-            continue
-        beatmap = score.beatmap
-        if beatmap is None or not score.processed or not score.is_current(beatmap):
-            continue
-        ranked = beatmap.beatmap_status.has_pp() | settings.enable_all_beatmap_pp
-        if not ranked or not mods_can_get_pp(int(score.gamemode), score.mods):
-            continue
-        if not score.pp or score.pp <= 0:
-            continue
-        current_best = best_per_map.get(score.beatmap_id)
-        if current_best is None or current_best.pp < score.pp:
-            best_per_map[score.beatmap_id] = BestScore(
-                user_id=user_id,
-                beatmap_id=score.beatmap_id,
-                acc=score.accuracy,
-                score_id=score.id,
-                pp=float(score.pp),
-                gamemode=gamemode,
-            )
-    return list(best_per_map.values())
 
 
 def build_total_score_best_scores(scores: list[Score]) -> list[TotalScoreBestScore]:

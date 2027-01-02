@@ -359,6 +359,7 @@ class SoloScoreSubmissionInfo(BaseModel):
             setting_mods = API_MODS[info.data["ruleset_id"]].get(mod["acronym"])
             if not setting_mods:
                 raise ValueError(f"Invalid mod: {mod['acronym']}")
+            incompatible_mods.add(mod["acronym"])
             incompatible_mods.update(setting_mods["IncompatibleMods"])
         return mods
 

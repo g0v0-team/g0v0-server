@@ -591,6 +591,10 @@ class Score(ScoreModel, table=True):
         """
         if self.score_version is not None:
             return self.total_score
+        return self.get_profile_score(mode)
+
+    def get_profile_score(self, mode: ScoringMode | None = None) -> int:
+        """Apply the profile's configured scoring mode to an eligible play."""
         if mode is None:
             mode = settings.scoring_mode
 
@@ -608,6 +612,26 @@ class Score(ScoreModel, table=True):
             return await ScoreModel.transform(self, includes=includes)
         return await LegacyScoreResp.from_db(session, self)
 
+    async def other_best(self, session: AsyncSession, *, same_mods: bool = False) -> "Score | None":
+        """Find the next best processed play on this revision, even on maps without a leaderboard."""
+        return (
+            await session.exec(
+                select(Score)
+                .where(
+                    Score.user_id == self.user_id,
+                    Score.gamemode == self.gamemode,
+                    Score.beatmap_id == self.beatmap_id,
+                    Score.map_md5 == self.map_md5,
+                    Score.id != self.id,
+                    col(Score.processed).is_(True),
+                    col(Score.passed).is_(True),
+                    Score.has_mods_query(mod_to_save(self.mods)) if same_mods else Score.score_version_query() == "",
+                )
+                .order_by(col(Score.total_score).desc(), col(Score.id))
+                .limit(1)
+            )
+        ).first()
+
     async def delete(
         self,
         session: AsyncSession,
@@ -616,34 +640,24 @@ class Score(ScoreModel, table=True):
         data = self.to_score_data()
 
         best = await self.awaitable_attrs.best_score
+        beatmap = await self.awaitable_attrs.beatmap
+        current = self.is_current(beatmap)
         if self.processed and self.score_version is None:
             statistics = await session.get(UserStatistics, (self.user_id, self.gamemode))
             if statistics:
                 statistics.total_score -= self.get_display_score()
                 statistics.level_current = calculate_score_to_level(statistics.total_score)
-                if not best and self.passed and self.max_combo == statistics.maximum_combo:
-                    await statistics.update_maximum_combo(session, self.id)
-        if best:
-            beatmap = await self.awaitable_attrs.beatmap
-            replacement = None
-            if self.is_current(beatmap):
-                replacement = (
-                    await session.exec(
-                        select(Score)
-                        .where(
-                            Score.user_id == self.user_id,
-                            Score.gamemode == self.gamemode,
-                            Score.beatmap_id == self.beatmap_id,
-                            Score.map_md5 == beatmap.checksum,
-                            Score.id != self.id,
-                            col(Score.processed).is_(True),
-                            col(Score.passed).is_(True),
-                            Score.has_mods_query(mod_to_save(self.mods)),
-                        )
-                        .order_by(col(Score.total_score).desc(), col(Score.id))
-                        .limit(1)
-                    )
-                ).first()
+                if current and self.passed and not best:
+                    if self.max_combo == statistics.maximum_combo:
+                        await statistics.update_maximum_combo(session, self.id)
+                    if settings.enable_all_beatmap_pp and not (
+                        beatmap.beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+                    ):
+                        other = await self.other_best(session)
+                        if self.beats(other):
+                            statistics.replace_ranked_best(self, other)
+        if best and current:
+            replacement = await self.other_best(session, same_mods=True)
             await best.delete(session, replacement)
             await session.refresh(self)
         if await self.awaitable_attrs.ranked_score:
@@ -1133,6 +1147,32 @@ async def get_user_best_pp_in_beatmap(
     ).first()
 
 
+def build_best_scores(user_id: int, gamemode: GameMode, scores: Sequence[Score]) -> list[BestScore]:
+    """Choose one eligible PP best per beatmap using the stored performance values."""
+    best_per_map: dict[int, BestScore] = {}
+    for score in scores:
+        if not score.processed or not score.passed or not score.pp or score.pp <= 0:
+            continue
+        beatmap = score.beatmap
+        if beatmap is None or not score.is_current(beatmap):
+            continue
+        if not (beatmap.beatmap_status.has_pp() or settings.enable_all_beatmap_pp):
+            continue
+        if not mods_can_get_pp(int(gamemode), score.mods):
+            continue
+        best = best_per_map.get(score.beatmap_id)
+        if best is None or score.pp > best.pp or (score.pp == best.pp and score.id < best.score_id):
+            best_per_map[score.beatmap_id] = BestScore(
+                user_id=user_id,
+                beatmap_id=score.beatmap_id,
+                acc=score.accuracy,
+                score_id=score.id,
+                pp=score.pp,
+                gamemode=gamemode,
+            )
+    return list(best_per_map.values())
+
+
 async def calculate_user_pp(session: AsyncSession, user_id: int, mode: GameMode) -> tuple[float, float]:
     """Calculate the user's total performance points (PP) and accuracy for a specific mode.
 
@@ -1144,9 +1184,13 @@ async def calculate_user_pp(session: AsyncSession, user_id: int, mode: GameMode)
     Returns:
         A tuple containing the total PP and accuracy for the user in the specified mode.
     """
-    pp_sum = 0
-    acc_sum = 0
-    bps = await get_user_best_pp(session, user_id, mode)
+    return aggregate_user_pp(await get_user_best_pp(session, user_id, mode))
+
+
+def aggregate_user_pp(bps: Sequence[BestScore]) -> tuple[float, float]:
+    """Weight the user's PP bests in descending PP order."""
+    pp_sum = 0.0
+    acc_sum = 0.0
     for i, s in enumerate(bps):
         pp_sum += calculate_weighted_pp(s.pp, i)
         acc_sum += calculate_weighted_acc(s.acc, i)
@@ -1155,6 +1199,15 @@ async def calculate_user_pp(session: AsyncSession, user_id: int, mode: GameMode)
         acc_sum *= 100 / (20 * (1 - math.pow(0.95, len(bps))))
     acc_sum = clamp(acc_sum, 0.0, 100.0)
     return pp_sum, acc_sum
+
+
+def user_best_pp_query(user: int, mode: GameMode, limit: int = 1000):
+    return (
+        select(BestScore)
+        .where(BestScore.user_id == user, BestScore.gamemode == mode)
+        .order_by(col(BestScore.pp).desc(), col(BestScore.score_id))
+        .limit(limit)
+    )
 
 
 async def get_user_best_pp(
@@ -1174,14 +1227,7 @@ async def get_user_best_pp(
     Returns:
         A list of the user's best scores for the specified mode, ordered by PP in descending order.
     """
-    return (
-        await session.exec(
-            select(BestScore)
-            .where(BestScore.user_id == user, BestScore.gamemode == mode)
-            .order_by(col(BestScore.pp).desc())
-            .limit(limit)
-        )
-    ).all()
+    return (await session.exec(user_best_pp_query(user, mode, limit))).all()
 
 
 def get_play_length(score: "Score", beatmap_length: int):
@@ -1250,7 +1296,7 @@ def calculate_total_score(score: Score, beatmap: Beatmap, submission: SoloScoreS
     except NotImplementedError:
         multiplier = 1.0
     raw = score.total_score_without_mods
-    if version is None or multiplier in (0, 1) or not raw:
+    if version is None or multiplier == 1:
         return round(raw * multiplier)
 
     if version == ScoreVersion.SV1 and submission is not None:
@@ -1262,7 +1308,9 @@ def calculate_total_score(score: Score, beatmap: Beatmap, submission: SoloScoreS
         base += 100 * submission.statistics.get(HitResult.SMALL_BONUS, 0)
         base += 1100 * submission.statistics.get(HitResult.LARGE_BONUS, 0)
         ticks = score.nlarge_tick_hit or 0
-        fixed_min = min(raw, base + 10 * ticks)
+        fixed_min = base + 10 * ticks
+        if raw < fixed_min:
+            raise RequestError(ErrorType.INVALID_REQUEST, {"field": "total_score_without_mods"})
         fixed_max = min(raw, base + 30 * ticks)
         low, high = sorted(fixed + (raw - fixed) * multiplier for fixed in (fixed_min, fixed_max))
         if max(fixed_min, math.floor(low) - hits) <= score.total_score <= math.ceil(high):
@@ -1271,6 +1319,8 @@ def calculate_total_score(score: Score, beatmap: Beatmap, submission: SoloScoreS
 
     # SV2 rounds the raw and modded totals separately. The original float is within
     # half a point of the raw integer, with ties rounded to even.
+    if not multiplier or not raw:
+        return 0
     lower, upper = raw - 0.5, raw + 0.5
     if raw % 2:
         lower = math.nextafter(lower, raw)
@@ -1513,15 +1563,17 @@ async def _process_score_events(score: "Score", session: AsyncSession, displaced
     )
 
 
-def rebuild_score_statistics(statistics: UserStatistics, scores: Sequence[Score]) -> None:
+def rebuild_score_statistics(
+    statistics: UserStatistics, scores: Sequence[Score], *, include_versioned: bool = False
+) -> None:
     """Rebuild score aggregates from processed plays without changing play counts or PP."""
     statistics.total_score = statistics.ranked_score = statistics.maximum_combo = 0
     statistics.grade_ss = statistics.grade_ssh = statistics.grade_s = statistics.grade_sh = statistics.grade_a = 0
     best: dict[int, Score] = {}
     for score in scores:
-        if not score.processed or score.score_version is not None:
+        if not score.processed or (not include_versioned and score.score_version is not None):
             continue
-        statistics.total_score += score.get_display_score()
+        statistics.total_score += score.get_profile_score()
         beatmap = score.beatmap
         if not score.passed or not score.is_current(beatmap):
             continue
@@ -1576,6 +1628,10 @@ async def _process_statistics(
         statistics.level_current = calculate_score_to_level(statistics.total_score)
         if current and score.passed and ranked:
             statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
+            if not has_leaderboard:
+                previous = await score.other_best(session)
+                if score.beats(previous):
+                    statistics.replace_ranked_best(previous, score)
 
     if current and score.passed and has_leaderboard:
         mod_for_save = mod_to_save(score.mods)

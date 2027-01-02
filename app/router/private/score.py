@@ -45,17 +45,19 @@ if settings.allow_delete_scores:
         current_user: ClientUser,
         storage_service: StorageService,
     ):
-        await lock_user(session, current_user.id)
+        user_id = current_user.id
+        # Discard the authentication snapshot before waiting for any pending score processing.
+        await session.rollback()
+        await lock_user(session, user_id)
         if await current_user.is_restricted(session):
             # Avoid deleting evidence of cheating
             raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
         score = await session.get(Score, score_id)
-        if not score or score.user_id != current_user.id:
+        if not score or score.user_id != user_id:
             raise RequestError(ErrorType.SCORE_NOT_FOUND)
 
         gamemode = score.gamemode
-        user_id = score.user_id
         await score.delete(session, storage_service)
         await session.commit()
         background_task.add_task(refresh_user_cache_background, redis, user_id, gamemode)

@@ -9,13 +9,15 @@ Create Date: 2026-12-31 16:07:33.436238
 from collections.abc import Sequence
 
 from app.config import settings
-from app.database import Score, UserStatistics
-from app.database.score import rebuild_score_statistics
+from app.database import BestScore, Score, UserStatistics
+from app.database.score import aggregate_user_pp, build_best_scores, rebuild_score_statistics, user_best_pp_query
+from app.models.mods import init_mods, init_ranked_mods
+from app.models.score import GameMode
 
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.orm import selectinload
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, delete, select
 
 # revision identifiers, used by Alembic.
 revision: str = "705ba752e68e"
@@ -24,16 +26,14 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
-def _sync_best_mods() -> None:
-    op.execute(
-        """
-        UPDATE total_score_best_scores AS b
-        JOIN scores AS s ON s.id = b.score_id
-        SET b.mods = s.mods->'$[*].acronym'
-        WHERE s.type = 'stable'
-          AND JSON_CONTAINS(b.mods, JSON_QUOTE('CL')) <> JSON_CONTAINS(s.mods->'$[*].acronym', JSON_QUOTE('CL'))
-        """
+def _affected_maps() -> dict[tuple[int, GameMode], set[int]]:
+    affected: dict[tuple[int, GameMode], set[int]] = {}
+    rows = op.get_bind().execute(
+        select(Score.user_id, Score.gamemode, Score.beatmap_id).where(Score.score_version_query() != "").distinct()
     )
+    for user_id, mode, beatmap_id in rows:
+        affected.setdefault((user_id, mode), set()).add(beatmap_id)
+    return affected
 
 
 def _backfill_bests() -> None:
@@ -88,22 +88,35 @@ def _backfill_bests() -> None:
         op.execute("DROP TEMPORARY TABLE version_bests")
 
 
-def _rebuild_affected_statistics() -> None:
-    # Only accounts with versioned scores could have mixed the three scoring systems.
+def _rebuild_affected_statistics(affected: dict[tuple[int, GameMode], set[int]], *, legacy: bool = False) -> None:
+    if not affected:
+        return
+    # Alembic does not run the API lifespan that loads the server's ranked-mod settings.
+    init_mods()
+    init_ranked_mods()
     with Session(op.get_bind()) as session:
-        affected = session.exec(
-            select(Score.user_id, Score.gamemode).where(Score.score_version_query() != "").distinct()
-        ).all()
-        for user_id, mode in affected:
-            statistics = session.get(UserStatistics, (user_id, mode))
-            if statistics is None:
-                continue
+        for (user_id, mode), maps in affected.items():
             scores = session.exec(
                 select(Score)
                 .where(Score.user_id == user_id, Score.gamemode == mode, col(Score.processed).is_(True))
                 .options(selectinload(Score.beatmap))
             ).all()
-            rebuild_score_statistics(statistics, scores)
+            # Preserve other maps and the original score PP so a downgrade can restore eligible CL plays.
+            session.exec(
+                delete(BestScore).where(
+                    col(BestScore.user_id) == user_id,
+                    col(BestScore.gamemode) == mode,
+                    col(BestScore.beatmap_id).in_(maps),
+                )
+            )
+            session.add_all(build_best_scores(user_id, mode, [s for s in scores if s.beatmap_id in maps]))
+            session.flush()
+            statistics = session.get(UserStatistics, (user_id, mode))
+            if statistics is None:
+                continue
+            rebuild_score_statistics(statistics, scores, include_versioned=legacy)
+            bests = session.exec(user_best_pp_query(user_id, mode)).all()
+            statistics.pp, statistics.hit_accuracy = aggregate_user_pp(bests)
             session.flush()
 
 
@@ -122,11 +135,12 @@ def upgrade() -> None:
         """
     )
     _backfill_bests()
-    _rebuild_affected_statistics()
+    _rebuild_affected_statistics(_affected_maps())
 
 
 def downgrade() -> None:
     """Restore the legacy stable format. Removed CL settings cannot be recovered."""
+    affected = _affected_maps()
     op.execute(
         """
         UPDATE scores
@@ -139,4 +153,5 @@ def downgrade() -> None:
           AND NOT JSON_CONTAINS(mods->'$[*].acronym', JSON_QUOTE('CL'))
         """
     )
-    _sync_best_mods()
+    _backfill_bests()
+    _rebuild_affected_statistics(affected, legacy=True)

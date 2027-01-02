@@ -16,11 +16,13 @@ from app.database.beatmap import Beatmap, BeatmapDict
 from app.database.beatmap_sync import BeatmapSync, SavedBeatmapMeta
 from app.database.beatmapset import Beatmapset, BeatmapsetDict
 from app.database.score import Score
+from app.database.statistics import UserStatistics
 from app.dependencies.database import get_redis, with_db
 from app.dependencies.storage import get_storage_service
 from app.helpers import bg_tasks, utcnow
 from app.log import logger
 from app.models.beatmap import BeatmapRankStatus
+from app.models.score import GameMode
 
 from .beatmapset_cache_service import get_beatmapset_cache_service
 
@@ -402,62 +404,72 @@ class BeatmapsetUpdateService:
 
         async with with_db() as session:
 
-            async def _process_update_or_delete_beatmaps(beatmap_id: int):
-                scores = await session.exec(select(Score).where(Score.beatmap_id == beatmap_id))
-                total = 0
+            async def _remove_old_scores(beatmap: Beatmap, old_checksum: str | None, was_ranked: bool):
+                query = select(Score).where(Score.beatmap_id == beatmap.id)
+                if beatmap.deleted_at is None:
+                    query = query.where(Score.map_md5 != beatmap.checksum)
+                scores = (await session.exec(query)).all()
+                # Reverse the previous revision once per player and mode, including maps with no public board.
+                if was_ranked:
+                    bests: dict[tuple[int, GameMode], Score] = {}
+                    for score in scores:
+                        if not score.processed or not score.passed or score.map_md5 != old_checksum:
+                            continue
+                        key = (score.user_id, score.gamemode)
+                        if score.score_version is None and score.beats(bests.get(key)):
+                            bests[key] = score
+                    for key, best in bests.items():
+                        statistics = await session.get(UserStatistics, key)
+                        if statistics:
+                            statistics.replace_ranked_best(best, None)
+                            await statistics.update_maximum_combo(session, best.id)
+
                 for score in scores:
                     if settings.old_score_processing_mode == OldScoreProcessingMode.STRICT:
                         await score.delete(session, storage_service)
                     elif settings.old_score_processing_mode == OldScoreProcessingMode.NORMAL:
                         if await score.awaitable_attrs.best_score:
                             assert score.best_score is not None
-                            await score.best_score.delete(session)
+                            await session.delete(score.best_score)
                         if await score.awaitable_attrs.ranked_score:
                             assert score.ranked_score is not None
                             await score.ranked_score.delete(session)
-                    total += 1
-                if total > 0:
-                    logger.opt(colors=True).info(f"<g>[beatmap: {beatmap_id}]</g> processed {total} old scores")
-                await session.commit()
+                if scores:
+                    logger.opt(colors=True).info(f"<g>[beatmap: {beatmap.id}]</g> processed {len(scores)} old scores")
 
             for change in changed:
+                beatmap = beatmaps.get(change.beatmap_id)
+                if not beatmap:
+                    logger.opt(colors=True).warning(
+                        f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
+                    )
+                    continue
                 if change.type == BeatmapChangeType.MAP_ADDED:
-                    beatmap = beatmaps.get(change.beatmap_id)
-                    if not beatmap:
-                        logger.opt(colors=True).warning(
-                            f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
-                        )
-                        continue
                     logger.opt(colors=True).info(
                         f"<g>[{beatmap['beatmapset_id']}]</g> adding beatmap <blue>{beatmap['id']}</blue>"
                     )
                     await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
                 else:
-                    beatmap = beatmaps.get(change.beatmap_id)
-                    if not beatmap:
-                        logger.opt(colors=True).warning(
-                            f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
-                        )
-                        continue
                     logger.opt(colors=True).info(
                         f"<g>[{beatmap['beatmapset_id']}]</g> processing beatmap <blue>{beatmap['id']}</blue> "
                         f"change <cyan>{change.type}</cyan>"
                     )
-                    new_db_beatmap = await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
                     existing_beatmap = await session.get(Beatmap, change.beatmap_id)
-                    if existing_beatmap:
-                        await session.merge(new_db_beatmap)
-                        if change.type == BeatmapChangeType.MAP_DELETED:
-                            existing_beatmap.deleted_at = utcnow()
-                        await session.commit()
+                    if existing_beatmap is None:
+                        continue
+                    old_checksum = existing_beatmap.checksum
+                    was_ranked = existing_beatmap.deleted_at is None and (
+                        existing_beatmap.beatmap_status.ranked() or settings.enable_all_beatmap_pp
+                    )
+                    if change.type == BeatmapChangeType.MAP_DELETED:
+                        existing_beatmap.deleted_at = utcnow()
                     else:
-                        if change.type == BeatmapChangeType.MAP_DELETED:
-                            logger.opt(colors=True).warning(
-                                f"<g>[beatmap: {change.beatmap_id}]</g> MAP_DELETED received "
-                                f"but beatmap not found in database; deletion skipped"
-                            )
+                        updated = await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
+                        await session.merge(updated)
                     if change.type != BeatmapChangeType.STATUS_CHANGED:
-                        await _process_update_or_delete_beatmaps(change.beatmap_id)
+                        await session.flush()
+                        await _remove_old_scores(existing_beatmap, old_checksum, was_ranked)
+                    await session.commit()
                 await get_beatmapset_cache_service(get_redis()).invalidate_beatmap_lookup_cache(change.beatmap_id)
 
 

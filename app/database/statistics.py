@@ -178,7 +178,7 @@ class UserStatistics(AsyncAttrs, UserStatisticsModel, table=True):
         for score, delta in ((previous, -1), (current, 1)):
             if score is None:
                 continue
-            self.ranked_score += delta * score.get_display_score()
+            self.ranked_score += delta * score.get_profile_score()
             match score.rank:
                 case Rank.X:
                     self.grade_ss += delta
