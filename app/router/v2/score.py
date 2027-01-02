@@ -978,6 +978,8 @@ async def create_playlist_score(
         if item.beatmap_id != beatmap_id:
             raise RequestError(ErrorType.BEATMAP_ID_MISMATCH_PLAYLIST_ITEM)
     else:
+        if beatmap_id == 0:
+            raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
         try:
             beatmap = await Beatmap.get_or_fetch(session, fetcher, bid=beatmap_id)
         except HTTPStatusError as exc:

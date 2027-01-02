@@ -238,6 +238,8 @@ async def lookup_beatmapset(
     Raises:
         RequestError: If beatmap not found.
     """
+    if beatmap_id == 0:
+        raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     user_id = current_user.id if current_user is not None else None
     resp = await cache_service.get_beatmap_lookup_from_cache(beatmap_id)
     if not resp:
@@ -282,6 +284,8 @@ async def get_beatmapset(
     Raises:
         RequestError: If beatmapset not found.
     """
+    if beatmapset_id == 0:
+        raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND)
     user_id = current_user.id if current_user is not None else None
     resp = await cache_service.get_beatmapset_from_cache(beatmapset_id)
     if not resp:

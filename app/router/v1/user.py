@@ -186,19 +186,6 @@ async def get_user(
     except KeyError as exc:
         raise RequestError(ErrorType.INVALID_RULESET_ID) from exc
 
-    # If ID query, try to get from cache first
-    cached_v1_user = None
-    user_id_for_cache = None
-
-    if is_id_query:
-        try:
-            user_id_for_cache = int(user)
-            cached_v1_user = await cache_service.get_v1_user_from_cache(user_id_for_cache, ruleset)
-            if cached_v1_user:
-                return [V1User(**cached_v1_user)]
-        except (ValueError, TypeError):
-            pass  # Not a valid user ID, continue with database query
-
     # Query user from database
     db_user = (
         await session.exec(
@@ -211,6 +198,14 @@ async def get_user(
 
     if not db_user:
         return []
+
+    if is_id_query:
+        cached_v1_user = await cache_service.get_v1_user_from_cache(db_user.id, ruleset)
+        if cached_v1_user:
+            try:
+                return [V1User(**cached_v1_user)]
+            except (ValueError, TypeError):
+                pass
 
     try:
         # Generate user data

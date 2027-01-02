@@ -20,7 +20,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.score import GameMode
     from app.router.v1.beatmap import get_beatmaps
     from app.router.v1.replay import download_replay
-    from app.router.v2.beatmap import batch_get_beatmaps
+    from app.router.v2.beatmap import batch_get_beatmaps, get_beatmap, lookup_beatmap
     from app.router.v2.beatmapset import get_beatmapset, lookup_beatmapset, search_beatmapset
     from app.router.v2.score import create_solo_score, download_score_replay
     from app.service import beatmapset_update_service as updates
@@ -217,6 +217,8 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
             active -= 1
             if bid == 3:
                 raise HTTPStatusError("missing", request=Mock(), response=Response(404))
+            if bid == 5:
+                raise ValueError("invalid upstream beatmap")
             existing[bid] = Beatmap(id=bid)
             return existing[bid]
 
@@ -224,11 +226,27 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
             patch.object(Beatmap, "get_or_fetch", side_effect=fetch) as get_or_fetch,
             patch.object(BeatmapModel, "transform", side_effect=lambda bm, **_kw: bm.id),
         ):
-            result = await batch_get_beatmaps(db, [1, 0, 2, 3, 2, 4], None, AsyncMock())
+            result = await batch_get_beatmaps(db, [1, 0, 2, 3, 2, 5, 4], None, AsyncMock())
             assert await batch_get_beatmaps(db, [0], None, AsyncMock()) == {"beatmaps": []}
         assert result == {"beatmaps": [1, 2, 4]}
         assert max_active == 1
-        assert get_or_fetch.await_count == 3
+        assert get_or_fetch.await_count == 4
+        db.rollback.assert_awaited_once()
+
+    async def test_zero_beatmap_id_is_not_fetched(self):
+        db = AsyncMock()
+        fetcher = AsyncMock()
+        cache = AsyncMock()
+        results = await asyncio.gather(
+            lookup_beatmap(db, None, fetcher, id=0),
+            get_beatmap(db, 0, None, fetcher),
+            lookup_beatmapset(db, Mock(), 0, None, fetcher, cache),
+            get_beatmapset(db, Mock(), 0, None, fetcher, cache),
+            return_exceptions=True,
+        )
+        assert all(isinstance(result, RequestError) and result.status_code == 404 for result in results)
+        db.exec.assert_not_awaited()
+        fetcher.get_beatmap.assert_not_awaited()
 
     async def test_score_token_rejects_unknown_hash(self):
         db = AsyncMock()

@@ -23,6 +23,8 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.score import GameMode, SoloScoreSubmissionInfo
     from app.models.user import BeatmapsetType
     from app.router.private.team import get_team
+    from app.router.v1 import user as v1_user
+    from app.router.v2 import user as v2_user
     from app.router.v2.tags import check_user_can_vote
     from app.router.v2.user import get_user_beatmapsets
     from app.service.user_cache_service import UserCacheService
@@ -174,6 +176,41 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
             ):
                 db.connection().exec_driver_sql("INSERT INTO scores VALUES (10, 1, ?, ?)", (mode, rank))
                 assert await check_user_can_vote(user, 1, session) is allowed
+
+    async def test_restricted_profiles_check_visibility_before_cache_lookup(self):
+        session = AsyncMock(spec=AsyncSession)
+        owner = User(id=10)
+        session.exec.return_value = Mock(first=lambda: owner, all=lambda: [20])
+        session.get.return_value = owner
+        cache = AsyncMock()
+        cache.get_user_from_cache.return_value = {"id": 10}
+        cache.get_users_from_cache.return_value = {10: {"id": 10}, 20: {"id": 20}}
+        tasks = BackgroundTasks()
+        with (
+            patch.object(User, "is_restricted", return_value=True),
+            patch.object(v2_user, "get_user_cache_service", return_value=cache),
+            patch.object(v2_user, "get_redis"),
+        ):
+            for viewer in (None, User(id=20)):
+                with self.assertRaises(RequestError) as error:  # noqa: PT027
+                    await v2_user.get_user_info(tasks, session, Mock(), "10", viewer)
+                assert error.exception.status_code == 404
+                with self.assertRaises(RequestError) as error:  # noqa: PT027
+                    await v2_user.get_user_info_ruleset(session, tasks, "10", GameMode.OSU, viewer)
+                assert error.exception.status_code == 404
+                with self.assertRaises(RequestError) as error:  # noqa: PT027
+                    await v2_user.get_user_scores(session, 20270102, tasks, 10, "recent", viewer)
+                assert error.exception.status_code == 404
+            cache.get_user_from_cache.assert_not_awaited()
+            cache.get_user_scores_from_cache.assert_not_awaited()
+            assert await v2_user.get_user_info(tasks, session, Mock(), "10", owner) == {"id": 10}
+            assert await v2_user.get_users(session, Mock(), tasks, [10, 20]) == {"users": [{"id": 20}]}
+            cache.get_users_from_cache.assert_awaited_once_with([20])
+
+        session.exec.return_value = Mock(first=lambda: None)
+        with patch.object(v1_user, "get_user_cache_service", return_value=cache), patch.object(v1_user, "get_redis"):
+            assert await v1_user.get_user(session, tasks, "10") == []
+            cache.get_v1_user_from_cache.assert_not_awaited()
 
     async def test_restricted_favourites_check_visibility_before_cache_lookup(self):
         session = AsyncMock(spec=AsyncSession)

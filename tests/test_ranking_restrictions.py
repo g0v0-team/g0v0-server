@@ -88,6 +88,38 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     assert cached == {"total": len(expected), "ranking": [{"user_id": uid} for uid in expected]}
                     assert live == cached
 
+    async def test_shrinking_ranking_evicts_only_obsolete_pages(self):
+        redis = AsyncMock()
+        storage = {}
+        redis.get.side_effect = storage.get
+        redis.set.side_effect = lambda key, value, **_kwargs: storage.update({key: value})
+
+        def unlink(*keys):
+            for key in keys:
+                storage.pop(key, None)
+
+        redis.unlink.side_effect = unlink
+        cache = RankingCacheService(redis)
+        mode = GameMode.OSU
+        await cache.cache_ranking(mode, "score", [{"user_id": 4}], "JP", 2)
+        await cache.cache_ranking(mode, "score", [{"user_id": 3}], "US", 2)
+        with patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}):
+            await cache.refresh_ranking_cache(self.db, mode, "score", "JP", max_pages=2)
+            assert await cache.get_cached_ranking(mode, "score", "JP", 1) == [{"user_id": 4}]
+            assert await cache.get_cached_ranking(mode, "score", "JP", 2) is None
+            self.conn.exec_driver_sql("UPDATE lazer_user_statistics SET is_ranked = 0 WHERE user_id = 4")
+            await cache.refresh_ranking_cache(self.db, mode, "score", "JP", max_pages=2)
+        assert await cache.get_cached_ranking(mode, "score", "JP", 1) is None
+        assert await cache.get_cached_ranking(mode, "score", "US", 2) == [{"user_id": 3}]
+        # A page cached by an on-demand request can exceed the scheduled refresh depth.
+        await cache.cache_ranking(mode, "score", [{"user_id": 4}], "JP", 3)
+        with (
+            patch.object(ranking, "get_redis", return_value=redis),
+            patch.object(ranking, "get_ranking_cache_service", return_value=cache),
+        ):
+            result = await ranking.get_user_ranking(self.db, BackgroundTasks(), mode, "score", None, "JP", 3)
+        assert result == {"ranking": [], "total": 0}
+
     async def test_failed_ranking_page_rolls_back_before_next_page(self):
         redis = AsyncMock()
         cache = RankingCacheService(redis)

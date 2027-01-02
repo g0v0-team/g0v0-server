@@ -21,6 +21,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 if TYPE_CHECKING:
     pass
 
+USER_RANKING_PAGE_SIZE = 50
+
 
 class RankingCacheService:
     """User ranking cache service.
@@ -338,6 +340,14 @@ class RankingCacheService:
             total_users_query = select(func.count()).select_from(UserStatistics).where(eligible)
             total_users = (await session.exec(total_users_query)).one()
 
+            # A shorter ranking must not leave pages from a previous refresh visible.
+            last_page = (total_users + USER_RANKING_PAGE_SIZE - 1) // USER_RANKING_PAGE_SIZE
+            if last_page < max_pages:
+                stale_keys = [
+                    self._get_cache_key(ruleset, type, country, page) for page in range(last_page + 1, max_pages + 1)
+                ]
+                await self.redis.unlink(*stale_keys)
+
             # Calculate statistics
             stats = {
                 "total": total_users,
@@ -355,7 +365,11 @@ class RankingCacheService:
             for page in range(1, max_pages + 1):
                 try:
                     statistics_list = await session.exec(
-                        select(UserStatistics).where(eligible).order_by(order_by).limit(50).offset(50 * (page - 1))
+                        select(UserStatistics)
+                        .where(eligible)
+                        .order_by(order_by)
+                        .limit(USER_RANKING_PAGE_SIZE)
+                        .offset(USER_RANKING_PAGE_SIZE * (page - 1))
                     )
 
                     statistics_data = statistics_list.all()

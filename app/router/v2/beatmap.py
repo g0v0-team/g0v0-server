@@ -70,10 +70,10 @@ async def lookup_beatmap(
     """
     if id is None and md5 is None and filename is None:
         raise RequestError(ErrorType.BEATMAP_LOOKUP_ARGS_MISSING)
-    if id is None and not md5:
+    if not id and not md5:
         raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     try:
-        beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=id, md5=md5)
+        beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=id or None, md5=md5)
     except HTTPError:
         raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
 
@@ -113,6 +113,8 @@ async def get_beatmap(
     Raises:
         RequestError: If beatmap not found.
     """
+    if beatmap_id == 0:
+        raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     try:
         beatmap = await Beatmap.get_or_fetch(db, fetcher, beatmap_id)
         if current_user is not None:
@@ -178,6 +180,9 @@ async def batch_get_beatmaps(
                         await Beatmap.get_or_fetch(db, fetcher, bid=bid)
                     except HTTPError:
                         continue
+                    except ValueError:
+                        # A malformed upstream payload may leave partially staged imports.
+                        await db.rollback()
             beatmaps = (await db.exec(query)).all()
     if current_user is not None:
         await db.refresh(current_user)
@@ -234,6 +239,8 @@ async def get_beatmap_attributes(
     Raises:
         RequestError: If beatmap not found or calculation not supported.
     """
+    if beatmap_id == 0:
+        raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     mods_ = []
     if mods and mods[0].isdigit():
         mods_ = int_to_mods(int(mods[0]))

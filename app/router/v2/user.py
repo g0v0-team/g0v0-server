@@ -118,12 +118,24 @@ async def get_users(
     cache_service = get_user_cache_service(redis)
 
     if user_ids:
-        # Try to get from cache first
+        # Cached profiles may predate a restriction or have been warmed by the owner.
+        visible = await session.exec(
+            select(User.id).where(
+                col(User.id).in_(user_ids[:50]),
+                col(User.id) != BANCHOBOT_ID,
+                ~User.is_restricted_query(col(User.id)),
+            )
+        )
+        visible_ids = set(visible.all())
+        if not visible_ids:
+            return {"users": []}
         cached_users = []
         uncached_user_ids = []
 
-        cached_users_by_id = await cache_service.get_users_from_cache(user_ids[:50])
+        cached_users_by_id = await cache_service.get_users_from_cache(list(visible_ids))
         for user_id in user_ids[:50]:  # Limit to 50
+            if user_id not in visible_ids:
+                continue
             cached_user = cached_users_by_id.get(user_id)
             if cached_user:
                 cached_users.append(cached_user)
@@ -422,15 +434,18 @@ async def get_user_info_ruleset(
     Raises:
         RequestError: If the user is not found.
     """
+    return await _get_user_profile(session, background_task, user_id, ruleset, current_user)
+
+
+async def _get_user_profile(
+    session: Database,
+    background_task: BackgroundTasks,
+    user_id: str,
+    ruleset: GameMode | None,
+    current_user: User | None,
+):
     redis = get_redis()
     cache_service = get_user_cache_service(redis)
-
-    # If numeric ID, try to get from cache first
-    if user_id.isdigit():
-        user_id_int = int(user_id)
-        cached_user = await cache_service.get_user_from_cache(user_id_int, ruleset)
-        if cached_user:
-            return cached_user
 
     searched_user = (
         await session.exec(
@@ -439,12 +454,13 @@ async def get_user_info_ruleset(
             )
         )
     ).first()
-    if not searched_user or searched_user.id == BANCHOBOT_ID:
+    if searched_user is None or not await visible_to_current_user(searched_user, current_user, session):
         raise RequestError(ErrorType.USER_NOT_FOUND)
-    searched_is_self = current_user is not None and current_user.id == searched_user.id
-    should_not_show = not searched_is_self and await searched_user.is_restricted(session)
-    if should_not_show:
-        raise RequestError(ErrorType.USER_NOT_FOUND)
+
+    if user_id.isdigit():
+        cached_user = await cache_service.get_user_from_cache(searched_user.id, ruleset)
+        if cached_user:
+            return cached_user
 
     user_resp = await UserModel.transform(
         searched_user,
@@ -490,38 +506,7 @@ async def get_user_info(
     Raises:
         RequestError: If the user is not found.
     """
-    redis = get_redis()
-    cache_service = get_user_cache_service(redis)
-
-    # If numeric ID, try to get from cache first
-    if user_id.isdigit():
-        user_id_int = int(user_id)
-        cached_user = await cache_service.get_user_from_cache(user_id_int)
-        if cached_user:
-            return cached_user
-
-    searched_user = (
-        await session.exec(
-            select(User).where(
-                User.id == int(user_id) if user_id.isdigit() else User.username == user_id.removeprefix("@")
-            )
-        )
-    ).first()
-    if not searched_user or searched_user.id == BANCHOBOT_ID:
-        raise RequestError(ErrorType.USER_NOT_FOUND)
-    searched_is_self = current_user is not None and current_user.id == searched_user.id
-    should_not_show = not searched_is_self and await searched_user.is_restricted(session)
-    if should_not_show:
-        raise RequestError(ErrorType.USER_NOT_FOUND)
-
-    user_resp = await UserModel.transform(
-        searched_user,
-        includes=User.USER_INCLUDES,
-    )
-
-    # Async cache result
-    background_task.add_task(cache_service.cache_user, user_resp)
-    return user_resp
+    return await _get_user_profile(session, background_task, user_id, None, current_user)
 
 
 beatmapset_includes = [*BeatmapsetModel.BEATMAPSET_TRANSFORMER_INCLUDES, "beatmaps"]
@@ -710,17 +695,17 @@ async def get_user_scores(
     redis = get_redis()
     cache_service = get_user_cache_service(redis)
 
-    # Try to get from cache first (use shorter cache time for recent type)
+    db_user = await session.get(User, user_id)
+    if db_user is None or not await visible_to_current_user(db_user, current_user, session):
+        raise RequestError(ErrorType.USER_NOT_FOUND)
+
+    # Use a shorter cache time for recent scores.
     cache_expire = 30 if type == "recent" else settings.user_scores_cache_expire_seconds
     cached_scores = await cache_service.get_user_scores_from_cache(
         user_id, type, include_fails, mode, limit, offset, is_legacy_api
     )
     if cached_scores is not None:
         return cached_scores
-
-    db_user = await session.get(User, user_id)
-    if db_user is None or not await visible_to_current_user(db_user, current_user, session):
-        raise RequestError(ErrorType.USER_NOT_FOUND)
 
     gamemode = mode or db_user.playmode
     where_clause = (col(Score.user_id) == db_user.id) & (col(Score.gamemode) == gamemode)

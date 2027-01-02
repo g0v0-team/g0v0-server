@@ -1241,6 +1241,55 @@ async def process_score(
     return score
 
 
+async def _save_pp_best(session: AsyncSession, score: Score, previous: BestScore | None) -> None:
+    if previous is not None:
+        if previous.score_id == score.id:
+            previous.pp = score.pp
+            previous.acc = score.accuracy
+            return
+        await session.delete(previous)
+    session.add(
+        BestScore(
+            user_id=score.user_id,
+            score_id=score.id,
+            beatmap_id=score.beatmap_id,
+            gamemode=score.gamemode,
+            pp=score.pp,
+            acc=score.accuracy,
+        )
+    )
+
+
+async def rebuild_beatmap_best_pp(session: AsyncSession, user_id: int, mode: GameMode, beatmap_id: int) -> None:
+    """Re-select the best after recalculation, including when the previous best lost PP."""
+    beatmap = await session.get(Beatmap, beatmap_id)
+    if beatmap is None:
+        return
+    previous = await get_user_best_pp_in_beatmap(session, beatmap_id, user_id, mode)
+    # An existing best is already eligible, including legacy rows without the ranked flag.
+    ranked = col(Score.ranked).is_(True)
+    if previous is not None:
+        ranked = ranked | (col(Score.id) == previous.score_id)
+    candidates = await session.exec(
+        select(Score)
+        .where(
+            Score.user_id == user_id,
+            Score.gamemode == mode,
+            Score.beatmap_id == beatmap_id,
+            Score.map_md5 == (beatmap.checksum or ""),
+            col(Score.processed).is_(True),
+            col(Score.passed).is_(True),
+            ranked,
+        )
+        .order_by(col(Score.pp).desc(), col(Score.id))
+    )
+    best = next((score for score in candidates if mods_can_get_pp(int(mode), score.mods)), None)
+    if best is not None:
+        await _save_pp_best(session, best, previous)
+    elif previous is not None:
+        await session.delete(previous)
+
+
 async def _process_score_pp(score: "Score", session: AsyncSession, redis: Redis, fetcher: "Fetcher"):
     if score.pp != 0:
         logger.debug(
@@ -1268,16 +1317,7 @@ async def _process_score_pp(score: "Score", session: AsyncSession, redis: Redis,
     beatmap_id = score.beatmap_id
     previous_pp_best = await get_user_best_pp_in_beatmap(session, beatmap_id, user_id, score.gamemode)
     if previous_pp_best is None or score.pp > previous_pp_best.pp:
-        best_score = BestScore(
-            user_id=user_id,
-            score_id=score.id,
-            beatmap_id=beatmap_id,
-            gamemode=score.gamemode,
-            pp=score.pp,
-            acc=score.accuracy,
-        )
-        session.add(best_score)
-        await session.delete(previous_pp_best) if previous_pp_best else None
+        await _save_pp_best(session, score, previous_pp_best)
         logger.info(
             "Updated PP best for user {user_id} | score_id={score_id} pp={pp:.2f}",
             user_id=user_id,

@@ -13,7 +13,7 @@ from app.dependencies.database import Database, get_redis
 from app.dependencies.user import get_optional_user
 from app.helpers import api_doc
 from app.models.score import GameMode
-from app.service.ranking_cache_service import get_ranking_cache_service
+from app.service.ranking_cache_service import USER_RANKING_PAGE_SIZE, get_ranking_cache_service
 
 from .router import router
 
@@ -442,12 +442,12 @@ async def get_user_ranking(
     cached_data = await cache_service.get_cached_ranking(ruleset, sort, country, page)
     cached_stats = await cache_service.get_cached_stats(ruleset, sort, country)
 
-    if cached_data and cached_stats:
-        # Return data from cache
-        return {
-            "ranking": cached_data,
-            "total": cached_stats.get("total", 0),
-        }
+    offset = USER_RANKING_PAGE_SIZE * (page - 1)
+    if cached_data and cached_stats and "total" in cached_stats:
+        total = cached_stats["total"]
+        if offset >= total:
+            return {"ranking": [], "total": total}
+        return {"ranking": cached_data, "total": total}
 
     # Cache miss, query from database
     eligible = ranking_filter(ruleset, country)
@@ -466,7 +466,7 @@ async def get_user_ranking(
     total_count = total_count_result.one()
 
     statistics_list = await session.exec(
-        select(UserStatistics).where(eligible).order_by(order_by).limit(50).offset(50 * (page - 1))
+        select(UserStatistics).where(eligible).order_by(order_by).limit(USER_RANKING_PAGE_SIZE).offset(offset)
     )
 
     # Transform to response format

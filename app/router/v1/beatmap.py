@@ -252,6 +252,8 @@ async def get_beatmaps(
     """
     beatmaps: list[Beatmap] = []
     results = []
+    if beatmap_id == 0 or (beatmap_id is None and checksum is None and beatmapset_id == 0):
+        return []
     if beatmap_id is not None:
         beatmaps.append(await Beatmap.get_or_fetch(session, fetcher, beatmap_id))
     elif checksum is not None:

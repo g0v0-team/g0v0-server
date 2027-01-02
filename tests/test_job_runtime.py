@@ -11,9 +11,10 @@ from sqlmodel import Session, SQLModel, select
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
     from app.calculating import CalculateError
     from app.config import settings
-    from app.database import RankHistory, ScoreProcessingJob, UserStatistics
+    from app.database import Beatmap, BestScore, RankHistory, Score, ScoreProcessingJob, User, UserStatistics
     from app.database.rank_history import RankTop
-    from app.models.score import GameMode
+    from app.models.beatmap import BeatmapRankStatus
+    from app.models.score import GameMode, Rank
     from app.service import score_processing
     from app.service.ranking_cache_service import RankingCacheService
     from app.tasks import calculate_all_user_rank, daily_challenge, recalculate_failed_score
@@ -39,7 +40,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         redis.lpop.side_effect = [["11", "invalid", "12"], []]
         session = AsyncMock()
         score = Mock(user_id=10, gamemode=GameMode.OSU)
-        session.get.side_effect = lambda _model, score_id: score if score_id == 12 else Mock()
+        session.get.side_effect = lambda _model, score_id, **_kwargs: score if score_id == 12 else Mock()
         session.exec.return_value = Mock(first=Mock(return_value=None))
 
         def calculate(score_to_retry, *_args, **_kwargs):
@@ -51,6 +52,8 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
             patch.object(recalculate_failed_score, "with_db") as with_db,
             patch.object(recalculate_failed_score, "get_redis", return_value=redis),
             patch.object(recalculate_failed_score, "get_fetcher", new=AsyncMock()),
+            patch.object(recalculate_failed_score, "lock_user"),
+            patch.object(recalculate_failed_score, "rebuild_beatmap_best_pp"),
             patch.object(recalculate_failed_score, "pre_fetch_and_calculate_pp", new=AsyncMock(side_effect=calculate)),
         ):
             with_db.return_value.__aenter__.return_value = session
@@ -58,6 +61,91 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         assert score.pp == 25.0
         session.commit.assert_awaited_once()
         redis.rpush.assert_awaited_once_with("score:need_recalculate", 11)
+
+    async def test_recalculation_updates_best_and_aggregate_together(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        tables = SQLModel.metadata.tables
+        names = ("lazer_users", "lazer_user_statistics", "beatmapsets", "beatmaps", "failtime", "scores", "best_scores")
+        SQLModel.metadata.create_all(engine, tables=[tables[name] for name in names])
+        mode = GameMode.OSU
+        now = datetime(2027, 1, 2, tzinfo=UTC)
+        with Session(engine) as db:
+            db.add(User(id=10, username="example", email="test@example.org", pw_bcrypt="test"))
+            db.add(UserStatistics(user_id=10, mode=mode, pp=99.5))
+            db.add(
+                Beatmap(
+                    id=5,
+                    beatmapset_id=1,
+                    user_id=10,
+                    mode=mode,
+                    total_length=10,
+                    version="test",
+                    url="test",
+                    last_updated=now,
+                    beatmap_status=BeatmapRankStatus.RANKED,
+                    checksum="current",
+                )
+            )
+            for sid, pp, checksum, passed in (
+                (1, 99.5, "current", True),
+                (2, 80, "current", True),
+                (3, 300, "old", True),
+                (4, 400, "current", False),
+            ):
+                db.add(
+                    Score(
+                        id=sid,
+                        user_id=10,
+                        beatmap_id=5,
+                        gamemode=mode,
+                        map_md5=checksum,
+                        ranked=True,
+                        processed=True,
+                        passed=passed,
+                        pp=pp,
+                        rank=Rank.A,
+                        type="lazer",
+                        accuracy=0.95,
+                        ended_at=now,
+                        started_at=now,
+                        has_replay=False,
+                        max_combo=1,
+                        mods=[],
+                        n300=1,
+                        n100=0,
+                        n50=0,
+                        nmiss=0,
+                        ngeki=0,
+                        nkatu=0,
+                    )
+                )
+            db.add(BestScore(user_id=10, score_id=1, beatmap_id=5, gamemode=mode, pp=99.5, acc=0.95))
+            db.commit()
+            session = AsyncMock()
+            session.get.side_effect = db.get
+            session.exec.side_effect = db.exec
+            session.add = db.add
+            session.delete.side_effect = db.delete
+            session.flush.side_effect = db.flush
+            session.rollback.side_effect = db.rollback
+            session.commit.side_effect = db.commit
+            redis = AsyncMock()
+            with (
+                patch.object(recalculate_failed_score, "with_db") as with_db,
+                patch.object(recalculate_failed_score, "get_redis", return_value=redis),
+                patch.object(recalculate_failed_score, "get_fetcher", new=AsyncMock()),
+                patch.object(recalculate_failed_score, "pre_fetch_and_calculate_pp") as calculate,
+            ):
+                with_db.return_value.__aenter__.return_value = session
+                for pp, expected_id, expected_pp in ((250, 1, 250), (50, 2, 80), (120, 1, 120)):
+                    redis.lpop.side_effect = [["1"], []]
+                    calculate.return_value = (pp, True)
+                    await recalculate_failed_score.recalculate_failed_score()
+                    best = db.exec(select(BestScore)).one()
+                    assert (best.score_id, best.pp) == (expected_id, expected_pp)
+                    assert db.exec(select(UserStatistics)).one().pp == expected_pp
+                    assert db.exec(select(Score).where(Score.id == 1)).one().pp == pp
 
     async def test_recalculation_requeues_batch_on_transaction_error(self):
         redis = AsyncMock()
