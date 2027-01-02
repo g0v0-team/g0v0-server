@@ -52,9 +52,9 @@ def int_to_mods(mods: int) -> list[APIMod]:
     for mod in range(31):
         if mods & (1 << mod):
             mod_list.append(LEGACY_MOD_TO_API_MOD[(1 << mod)])
-    if mods & (1 << 14):  # PF
+    if mods & (1 << 14) and mods & (1 << 5):  # PF
         mod_list.remove(LEGACY_MOD_TO_API_MOD[(1 << 5)])  # SD
-    if mods & (1 << 9):  # NC
+    if mods & (1 << 9) and mods & (1 << 6):  # NC
         mod_list.remove(LEGACY_MOD_TO_API_MOD[(1 << 6)])  # DT
     return mod_list
 

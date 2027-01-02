@@ -19,6 +19,7 @@ from app.models.error import ErrorType, RequestError
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
 from app.service.user_cache_service import refresh_user_cache_background
+from app.service.verification_service import lock_user
 
 from .router import router
 
@@ -44,16 +45,19 @@ if settings.allow_delete_scores:
         current_user: ClientUser,
         storage_service: StorageService,
     ):
+        user_id = current_user.id
+        # Discard the authentication snapshot before waiting for any pending score processing.
+        await session.rollback()
+        await lock_user(session, user_id)
         if await current_user.is_restricted(session):
             # Avoid deleting evidence of cheating
             raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
         score = await session.get(Score, score_id)
-        if not score or score.user_id != current_user.id:
+        if not score or score.user_id != user_id:
             raise RequestError(ErrorType.SCORE_NOT_FOUND)
 
         gamemode = score.gamemode
-        user_id = score.user_id
         await score.delete(session, storage_service)
         await session.commit()
         background_task.add_task(refresh_user_cache_background, redis, user_id, gamemode)

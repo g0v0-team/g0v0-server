@@ -38,25 +38,10 @@ class PlaylistBestScore(SQLModel, table=True):
     )
 
 
-async def process_playlist_best_score(
-    room_id: int,
-    playlist_id: int,
-    user_id: int,
-    score: "Score",
-    is_realtime: bool,
-    session: AsyncSession,
-):
-    """Process and update best score for a playlist item.
-
-    Args:
-        room_id: The multiplayer room ID.
-        playlist_id: The playlist item ID.
-        user_id: The user ID.
-        score: The newly saved score.
-        is_realtime: Whether failed scores are eligible for the best score.
-        session: Database session.
-    """
-    previous = (
+async def _locked_playlist_best(
+    room_id: int, playlist_id: int, user_id: int, session: AsyncSession
+) -> PlaylistBestScore | None:
+    return (
         await session.exec(
             select(PlaylistBestScore)
             .where(
@@ -68,6 +53,45 @@ async def process_playlist_best_score(
             .execution_options(populate_existing=True)
         )
     ).first()
+
+
+def _should_replace_playlist_best(
+    score: "Score", previous: PlaylistBestScore, is_realtime: bool, win_condition: WinCondition | None
+) -> bool:
+    if not score.passed and not is_realtime:
+        return False
+    if score.passed and not previous.score.passed:
+        return True
+    if win_condition == WinCondition.PP:
+        # PP does not exist yet at submission. The statistics job picks the
+        # best processed result after calculation, without counting an attempt.
+        return False
+    if win_condition == WinCondition.ACCURACY:
+        if not score.passed and previous.score.passed:
+            return False
+        current_value, previous_value = score.accuracy, previous.score.accuracy
+    elif win_condition == WinCondition.COMBO:
+        if not score.passed and previous.score.passed:
+            return False
+        current_value, previous_value = score.max_combo, previous.score.max_combo
+    else:
+        # Preserve the existing raw-total rule for score-based realtime items.
+        current_value, previous_value = score.total_score, previous.total_score
+    return (current_value, -score.id) > (previous_value, -previous.score_id)
+
+
+async def process_playlist_best_score(
+    room_id: int,
+    playlist_id: int,
+    user_id: int,
+    score: "Score",
+    is_realtime: bool,
+    session: AsyncSession,
+    *,
+    win_condition: WinCondition | None = None,
+):
+    """Record one attempt under the user lock and update its best by the item criterion."""
+    previous = await _locked_playlist_best(room_id, playlist_id, user_id, session)
     if previous is None:
         previous = PlaylistBestScore(
             user_id=user_id,
@@ -78,12 +102,72 @@ async def process_playlist_best_score(
             total_score=score.total_score if score.passed or is_realtime else 0,
         )
         session.add(previous)
-    elif (score.passed or is_realtime) and (
-        previous.total_score < score.total_score or (score.passed and not previous.score.passed)
-    ):
+    elif _should_replace_playlist_best(score, previous, is_realtime, win_condition):
         previous.score_id = score.id
         previous.total_score = score.total_score
     previous.attempts += 1
+    await session.flush()
+
+
+async def refresh_pp_playlist_best_score(
+    room_id: int, playlist_id: int, user_id: int, is_realtime: bool, session: AsyncSession
+) -> None:
+    """Select the best finalized PP result under the same user lock as submission."""
+    from .score import Score
+
+    previous = await _locked_playlist_best(room_id, playlist_id, user_id, session)
+    scope = (
+        Score.room_id == room_id,
+        Score.playlist_item_id == playlist_id,
+        Score.user_id == user_id,
+    )
+    best = (
+        await session.exec(
+            select(Score)
+            .where(
+                *scope,
+                col(Score.processed).is_(True),
+                col(Score.passed).is_(True) if not is_realtime else True,
+            )
+            .order_by(col(Score.passed).desc(), col(Score.pp).desc(), col(Score.id))
+            .limit(1)
+        )
+    ).first()
+    if previous is None:
+        # Deleting the previous best can remove the attempt row while other
+        # submissions still exist. Recreate it from the surviving scores.
+        if best is None or not best.passed:
+            placeholder = (
+                await session.exec(
+                    select(Score)
+                    .where(*scope)
+                    .order_by(
+                        col(Score.passed).desc(), col(Score.processed).desc(), col(Score.pp).desc(), col(Score.id)
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if placeholder is not None and (best is None or placeholder.passed):
+                best = placeholder
+        if best is not None:
+            attempts = (await session.exec(select(func.count()).select_from(Score).where(*scope))).one()
+            session.add(
+                PlaylistBestScore(
+                    user_id=user_id,
+                    score_id=best.id,
+                    room_id=room_id,
+                    playlist_id=playlist_id,
+                    total_score=best.total_score if best.passed or is_realtime else 0,
+                    attempts=attempts,
+                )
+            )
+            await session.flush()
+        return
+    if best is None or (previous.score.passed and not best.passed):
+        # Keep the passing placeholder if its PP job has not completed yet.
+        return
+    previous.score_id = best.id
+    previous.total_score = best.total_score
     await session.flush()
 
 

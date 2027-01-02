@@ -1,6 +1,7 @@
 """Core mod schema and helpers backed by static/mods.json."""
 
 import json
+import math
 from typing import NotRequired, TypedDict
 
 from app.path import STATIC_DIR
@@ -57,7 +58,7 @@ def init_mods():
 
 
 def get_available_mods(ruleset_id: int, required_mods: list[APIMod]) -> list[APIMod]:
-    """Return user-playable mods that are compatible with required mods."""
+    """Return compatible user-playable optional mods without changing the score version."""
 
     if ruleset_id not in API_MODS:
         return []
@@ -72,7 +73,7 @@ def get_available_mods(ruleset_id: int, required_mods: list[APIMod]) -> list[API
 
     available_mods = []
     for mod_acronym, mod_data in ruleset_mods.items():
-        if mod_acronym in required_mod_acronyms:
+        if mod_acronym in required_mod_acronyms or mod_acronym in {"SV1", "SV2"}:
             continue
 
         if mod_acronym in incompatible_mods:
@@ -93,6 +94,23 @@ def mod_to_save(mods: list[APIMod]) -> list[str]:
     s = list({mod["acronym"] for mod in mods})
     s.sort()
     return s
+
+
+def normalize_direct_rate(mod: APIMod) -> APIMod:
+    """Normalize explicitly configured fixed playback rates without mutating the input."""
+    mod_settings = mod.get("settings", {})
+    if mod["acronym"] not in {"DT", "NC", "HT", "DC"} or "speed_change" not in mod_settings:
+        return mod
+    rate = mod_settings["speed_change"]
+    if isinstance(rate, bool):
+        raise ValueError("speed_change must be a positive finite number")
+    try:
+        numeric_rate = float(rate)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("speed_change must be a positive finite number") from exc
+    if not math.isfinite(numeric_rate) or numeric_rate <= 0:
+        raise ValueError("speed_change must be a positive finite number")
+    return APIMod(acronym=mod["acronym"], settings={**mod_settings, "speed_change": numeric_rate})
 
 
 def get_speed_rate(mods: list[APIMod]):

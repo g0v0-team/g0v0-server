@@ -16,14 +16,22 @@ import warnings
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from app.calculating import CalculateError, calculate_pp, calculate_score_to_level, init_calculator
+from app.calculating import CalculateError, calculate_pp, init_calculator
 from app.calculating.osu import calculate_accuracy, calculate_rank
 from app.config import settings
 from app.const import BANCHOBOT_ID
 from app.database import TotalScoreBestScore, UserStatistics
 from app.database.beatmap import Beatmap, calculate_beatmap_attributes, clear_cached_beatmap_raws
 from app.database.best_scores import BestScore
-from app.database.score import Score, calculate_playtime, calculate_user_pp
+from app.database.score import (
+    Score,
+    build_best_scores,
+    build_total_score_best_scores,
+    calculate_playtime,
+    calculate_total_score,
+    calculate_user_pp,
+    rebuild_score_statistics,
+)
 from app.dependencies.database import engine, get_redis
 from app.dependencies.fetcher import get_fetcher
 from app.fetcher import Fetcher
@@ -31,13 +39,11 @@ from app.fetcher.beatmap_raw import NoBeatmapError
 from app.log import log
 from app.models.mods import (
     APIMod,
-    get_mod_multiplier_calculator,
     init_mods,
     init_ranked_mods,
-    mod_to_save,
     mods_can_get_pp,
 )
-from app.models.score import GameMode, Rank
+from app.models.score import GameMode
 from app.plugins import manager
 
 from httpx import HTTPError
@@ -744,12 +750,7 @@ async def determine_score_targets(config: ScoreConfig) -> dict[tuple[int, GameMo
 
 
 def recalculate_score_total(score: Score, beatmap: Beatmap) -> int:
-    try:
-        mod_multiplier_calculator = get_mod_multiplier_calculator(score, beatmap, score.client_version)
-        mod_multiplier = mod_multiplier_calculator.calculate()
-    except NotImplementedError:
-        mod_multiplier = 1.0
-    return round(score.total_score_without_mods * mod_multiplier)
+    return calculate_total_score(score, beatmap)
 
 
 def recalculate_score_accuracy_and_rank(score: Score) -> tuple[bool, bool]:
@@ -874,65 +875,6 @@ async def recalc_score_pp(
     return None
 
 
-def build_best_scores(user_id: int, gamemode: GameMode, scores: list[Score]) -> list[BestScore]:
-    best_per_map: dict[int, BestScore] = {}
-    for score in scores:
-        if not score.passed:
-            continue
-        beatmap = score.beatmap
-        if beatmap is None:
-            continue
-        ranked = beatmap.beatmap_status.has_pp() | settings.enable_all_beatmap_pp
-        if not ranked or not mods_can_get_pp(int(score.gamemode), score.mods):
-            continue
-        if not score.pp or score.pp <= 0:
-            continue
-        current_best = best_per_map.get(score.beatmap_id)
-        if current_best is None or current_best.pp < score.pp:
-            best_per_map[score.beatmap_id] = BestScore(
-                user_id=user_id,
-                beatmap_id=score.beatmap_id,
-                acc=score.accuracy,
-                score_id=score.id,
-                pp=float(score.pp),
-                gamemode=gamemode,
-            )
-    return list(best_per_map.values())
-
-
-def build_total_score_best_scores(scores: list[Score]) -> list[TotalScoreBestScore]:
-    beatmap_scores: dict[int, list[TotalScoreBestScore]] = {}
-    for score in scores:
-        if not score.passed:
-            continue
-        beatmap = score.beatmap
-        if beatmap is None:
-            continue
-        if not (beatmap.beatmap_status.has_leaderboard() | settings.enable_all_beatmap_leaderboard):
-            continue
-        mods_saved = mod_to_save(score.mods)
-        new_entry = TotalScoreBestScore(
-            user_id=score.user_id,
-            score_id=score.id,
-            beatmap_id=score.beatmap_id,
-            gamemode=score.gamemode,
-            total_score=score.total_score,
-            mods=mods_saved,
-            rank=score.rank,
-        )
-        entries = beatmap_scores.setdefault(score.beatmap_id, [])
-        existing = next((item for item in entries if item.mods == mods_saved), None)
-        if existing is None:
-            entries.append(new_entry)
-        elif score.total_score > existing.total_score:
-            entries.remove(existing)
-            entries.append(new_entry)
-    result: list[TotalScoreBestScore] = []
-    for values in beatmap_scores.values():
-        result.extend(values)
-    return result
-
-
 async def _recalculate_statistics(
     statistics: UserStatistics,
     session: AsyncSession,
@@ -941,32 +883,20 @@ async def _recalculate_statistics(
     statistics.pp, statistics.hit_accuracy = await calculate_user_pp(session, statistics.user_id, statistics.mode)
 
     statistics.play_count = 0
-    statistics.total_score = 0
-    statistics.maximum_combo = 0
     statistics.play_time = 0
     statistics.total_hits = 0
     statistics.count_100 = 0
     statistics.count_300 = 0
     statistics.count_50 = 0
     statistics.count_miss = 0
-    statistics.ranked_score = 0
-    statistics.grade_ss = 0
-    statistics.grade_ssh = 0
-    statistics.grade_s = 0
-    statistics.grade_sh = 0
-    statistics.grade_a = 0
-
-    cached_best: dict[int, Score] = {}
+    rebuild_score_statistics(statistics, scores)
 
     for score in scores:
         beatmap = score.beatmap
-        if beatmap is None:
+        if beatmap is None or not score.processed:
             continue
 
         statistics.play_count += 1
-        # Use display score based on configured scoring mode
-        display_score = score.get_display_score()
-        statistics.total_score += display_score
 
         playtime, is_valid = calculate_playtime(score, beatmap.hit_length)
         if is_valid:
@@ -977,42 +907,6 @@ async def _recalculate_statistics(
         statistics.count_50 += score.n50
         statistics.count_miss += score.nmiss
         statistics.total_hits += score.n300 + score.ngeki + score.n100 + score.nkatu + score.n50
-
-        ranked = beatmap.beatmap_status.has_pp() | settings.enable_all_beatmap_pp
-        if ranked and score.passed:
-            statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
-            previous = cached_best.get(score.beatmap_id)
-            # Calculate difference using display scores
-            previous_display = previous.get_display_score() if previous else 0
-            difference = display_score - previous_display
-            if difference > 0:
-                cached_best[score.beatmap_id] = score
-                statistics.ranked_score += difference
-                match score.rank:
-                    case Rank.X:
-                        statistics.grade_ss += 1
-                    case Rank.XH:
-                        statistics.grade_ssh += 1
-                    case Rank.S:
-                        statistics.grade_s += 1
-                    case Rank.SH:
-                        statistics.grade_sh += 1
-                    case Rank.A:
-                        statistics.grade_a += 1
-                if previous is not None:
-                    match previous.rank:
-                        case Rank.X:
-                            statistics.grade_ss -= 1
-                        case Rank.XH:
-                            statistics.grade_ssh -= 1
-                        case Rank.S:
-                            statistics.grade_s -= 1
-                        case Rank.SH:
-                            statistics.grade_sh -= 1
-                        case Rank.A:
-                            statistics.grade_a -= 1
-
-    statistics.level_current = calculate_score_to_level(statistics.total_score)
 
 
 async def recalculate_user_mode_performance(

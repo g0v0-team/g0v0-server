@@ -535,6 +535,20 @@ def calculate_rank(score: "ScoreData | Score") -> Rank:
     has_vision_restricted_mod = _score_has_any_mod(score, {"FL", "HD"})
     acc = score.accuracy
 
+    if mode == GameMode.OSU and _score_has_any_mod(score, {"SV1"}):
+        # ScoreV1 grades depend on the ratio of 300s and 50s, not overall accuracy.
+        great, meh = score.n300 or 0, score.n50 or 0
+        total = great + (score.n100 or 0) + meh + (score.nmiss or 0)
+        if great == total:
+            return Rank.XH if has_vision_restricted_mod else Rank.X
+        if great * 10 > total * 9 and meh * 100 <= total and not score.nmiss:
+            return Rank.SH if has_vision_restricted_mod else Rank.S
+        if great * 10 > total * 9 or (great * 10 > total * 8 and not score.nmiss):
+            return Rank.A
+        if great * 10 > total * 8 or (great * 10 > total * 7 and not score.nmiss):
+            return Rank.B
+        return Rank.C if great * 10 > total * 6 else Rank.D
+
     match mode:
         case GameMode.OSU | GameMode.TAIKO:
             if acc == 1.0:

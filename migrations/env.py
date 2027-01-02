@@ -32,6 +32,9 @@ target_metadata = SQLModel.metadata
 
 
 def include_object(object, name, type_, reflected, compare_to) -> bool:  # noqa: ARG001
+    # MySQL reflects this multi-valued expression as a plain index on mods.
+    if type_ == "index" and name == "idx_score_mod_acronym" and compare_to is not None:
+        return False
     if type_ != "table":
         return True
     return name != "banchobot_id_migration" and not name.endswith("alembic_version") and not name.startswith("plugin_")

@@ -15,16 +15,21 @@ from app.config import OldScoreProcessingMode, settings
 from app.database.beatmap import Beatmap, BeatmapDict
 from app.database.beatmap_sync import BeatmapSync, SavedBeatmapMeta
 from app.database.beatmapset import Beatmapset, BeatmapsetDict
-from app.database.score import Score
+from app.database.score import Score, build_total_score_best_scores, rebuild_ranked_score_statistics
+from app.database.statistics import UserStatistics
+from app.database.total_score_best_scores import TotalScoreBestScore
 from app.dependencies.database import get_redis, with_db
 from app.dependencies.storage import get_storage_service
 from app.helpers import bg_tasks, utcnow
 from app.log import logger
 from app.models.beatmap import BeatmapRankStatus
+from app.models.score import GameMode
 
 from .beatmapset_cache_service import get_beatmapset_cache_service
+from .verification_service import lock_user
 
 from httpx import HTTPError, HTTPStatusError
+from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -37,6 +42,106 @@ class BeatmapChangeType(Enum):
     MAP_DELETED = "map_deleted"
     MAP_ADDED = "map_added"
     STATUS_CHANGED = "status_changed"
+
+
+async def _lock_beatmap_for_score_cleanup(session: AsyncSession, beatmap_id: int) -> Beatmap | None:
+    """Lock score owners before the map, then re-read the set under the map lock."""
+
+    owners_query = select(Score.user_id).where(Score.beatmap_id == beatmap_id)
+    owner_ids = set((await session.exec(owners_query.distinct())).all())
+    # The initial discovery query must not pin a repeatable-read snapshot.
+    await session.rollback()
+
+    while True:
+        for user_id in sorted(owner_ids):
+            await lock_user(session, user_id)
+
+        beatmap = await session.get(Beatmap, beatmap_id, with_for_update=True, populate_existing=True)
+        if beatmap is None:
+            return None
+
+        # This is the first consistent read after the rollback and locking reads.
+        # The map row lock prevents new score inserts (the beatmap FK), and
+        # a fresh snapshot sees any owners that arrived during lock acquisition.
+        # Do not lock their score rows before acquiring their user locks.
+        current_owners = set((await session.exec(owners_query.distinct())).all())
+        if current_owners <= owner_ids:
+            return beatmap
+        owner_ids.update(current_owners)
+        await session.rollback()
+
+
+async def _reconcile_status_change(
+    session: AsyncSession,
+    beatmap: Beatmap,
+    *,
+    was_ranked: bool,
+    had_leaderboard: bool,
+    revision_owners: set[tuple[int, GameMode]] | None = None,
+) -> None:
+    """Reconcile current eligible plays after a status or revision change under the owner locks."""
+    ranked = beatmap.deleted_at is None and (beatmap.beatmap_status.ranked() or settings.enable_all_beatmap_pp)
+    has_leaderboard = beatmap.deleted_at is None and (
+        beatmap.beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+    )
+    revision_changed = revision_owners is not None
+    if not revision_changed and ranked == was_ranked and has_leaderboard == had_leaderboard:
+        return
+    current_scores = (
+        await session.exec(
+            select(Score)
+            .where(
+                Score.beatmap_id == beatmap.id,
+                Score.map_md5 == beatmap.checksum,
+                col(Score.processed).is_(True),
+                col(Score.passed).is_(True),
+            )
+            .options(selectinload(Score.beatmap))
+        )
+    ).all()
+
+    if revision_changed or has_leaderboard != had_leaderboard:
+        # Plays made while no public board existed can become eligible on promotion.
+        # Retain unchanged rows rather than deleting and reinserting their primary keys.
+        desired = (
+            {best.score_id: best for best in build_total_score_best_scores(current_scores)} if has_leaderboard else {}
+        )
+        existing = (
+            await session.exec(select(TotalScoreBestScore).where(TotalScoreBestScore.beatmap_id == beatmap.id))
+        ).all()
+        for best in existing:
+            if best.score_id in desired:
+                del desired[best.score_id]
+            else:
+                await session.delete(best)
+        session.add_all(list(desired.values()))
+
+    if revision_changed or ranked != was_ranked:
+        owners = {(score.user_id, score.gamemode) for score in current_scores if score.score_version is None}
+        owners.update(revision_owners or ())
+        for user_id, mode in sorted(owners):
+            statistics = await session.get(UserStatistics, (user_id, mode))
+            if statistics is None:
+                continue
+            query = (
+                select(Score)
+                .join(Beatmap, col(Beatmap.id) == Score.beatmap_id)
+                .where(
+                    Score.user_id == user_id,
+                    Score.gamemode == mode,
+                    col(Score.processed).is_(True),
+                    col(Score.passed).is_(True),
+                    Score.map_md5 == Beatmap.checksum,
+                    col(Beatmap.deleted_at).is_(None),
+                    Score.score_version_query() == "",
+                )
+                .options(selectinload(Score.beatmap))
+            )
+            if not settings.enable_all_beatmap_pp:
+                query = query.where(col(Beatmap.beatmap_status).in_([s for s in BeatmapRankStatus if s.ranked()]))
+            # Rebuild ranked aggregates from source plays so stale contributions from
+            # previous status changes cannot be subtracted from unrelated maps.
+            rebuild_ranked_score_statistics(statistics, (await session.exec(query)).all())
 
 
 class BeatmapsetChangeType(Enum):
@@ -402,62 +507,87 @@ class BeatmapsetUpdateService:
 
         async with with_db() as session:
 
-            async def _process_update_or_delete_beatmaps(beatmap_id: int):
-                scores = await session.exec(select(Score).where(Score.beatmap_id == beatmap_id))
-                total = 0
+            async def _remove_old_scores(beatmap: Beatmap) -> tuple[list[str], set[tuple[int, GameMode]]]:
+                replay_filenames: list[str] = []
+                query = select(Score).where(Score.beatmap_id == beatmap.id)
+                if beatmap.deleted_at is None:
+                    query = query.where(Score.map_md5 != beatmap.checksum)
+                scores = (await session.exec(query)).all()
+                # Include retained old-revision owners even if they no longer
+                # have any eligible plays on this map after the change.
+                owners = {
+                    (score.user_id, score.gamemode)
+                    for score in scores
+                    if score.processed and score.score_version is None
+                }
                 for score in scores:
                     if settings.old_score_processing_mode == OldScoreProcessingMode.STRICT:
-                        await score.delete(session, storage_service)
+                        replay_filenames.append(score.replay_filename)
+                        await score.delete(session, storage_service, delete_replay=False)
                     elif settings.old_score_processing_mode == OldScoreProcessingMode.NORMAL:
-                        if await score.awaitable_attrs.best_score:
-                            assert score.best_score is not None
-                            await score.best_score.delete(session)
+                        # Total-score best rows are reconciled as a set below.
                         if await score.awaitable_attrs.ranked_score:
                             assert score.ranked_score is not None
                             await score.ranked_score.delete(session)
-                    total += 1
-                if total > 0:
-                    logger.opt(colors=True).info(f"<g>[beatmap: {beatmap_id}]</g> processed {total} old scores")
-                await session.commit()
+                if scores:
+                    logger.opt(colors=True).info(f"<g>[beatmap: {beatmap.id}]</g> processed {len(scores)} old scores")
+                return replay_filenames, owners
 
             for change in changed:
+                beatmap = beatmaps.get(change.beatmap_id)
+                if not beatmap:
+                    logger.opt(colors=True).warning(
+                        f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
+                    )
+                    continue
                 if change.type == BeatmapChangeType.MAP_ADDED:
-                    beatmap = beatmaps.get(change.beatmap_id)
-                    if not beatmap:
-                        logger.opt(colors=True).warning(
-                            f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
-                        )
-                        continue
                     logger.opt(colors=True).info(
                         f"<g>[{beatmap['beatmapset_id']}]</g> adding beatmap <blue>{beatmap['id']}</blue>"
                     )
                     await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
                 else:
-                    beatmap = beatmaps.get(change.beatmap_id)
-                    if not beatmap:
-                        logger.opt(colors=True).warning(
-                            f"<g>[beatmap: {change.beatmap_id}]</g> beatmap data not found in beatmapset, skipping"
-                        )
-                        continue
                     logger.opt(colors=True).info(
                         f"<g>[{beatmap['beatmapset_id']}]</g> processing beatmap <blue>{beatmap['id']}</blue> "
                         f"change <cyan>{change.type}</cyan>"
                     )
-                    new_db_beatmap = await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
-                    existing_beatmap = await session.get(Beatmap, change.beatmap_id)
-                    if existing_beatmap:
-                        await session.merge(new_db_beatmap)
-                        if change.type == BeatmapChangeType.MAP_DELETED:
-                            existing_beatmap.deleted_at = utcnow()
-                        await session.commit()
+                    existing_beatmap = await _lock_beatmap_for_score_cleanup(session, change.beatmap_id)
+                    if existing_beatmap is None:
+                        await session.rollback()
+                        continue
+                    was_ranked = existing_beatmap.deleted_at is None and (
+                        existing_beatmap.beatmap_status.ranked() or settings.enable_all_beatmap_pp
+                    )
+                    had_leaderboard = existing_beatmap.deleted_at is None and (
+                        existing_beatmap.beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+                    )
+                    if change.type == BeatmapChangeType.MAP_DELETED:
+                        existing_beatmap.deleted_at = utcnow()
                     else:
-                        if change.type == BeatmapChangeType.MAP_DELETED:
-                            logger.opt(colors=True).warning(
-                                f"<g>[beatmap: {change.beatmap_id}]</g> MAP_DELETED received "
-                                f"but beatmap not found in database; deletion skipped"
-                            )
-                    if change.type != BeatmapChangeType.STATUS_CHANGED:
-                        await _process_update_or_delete_beatmaps(change.beatmap_id)
+                        updated = await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
+                        await session.merge(updated)
+                    replay_filenames = []
+                    await session.flush()
+                    if change.type == BeatmapChangeType.STATUS_CHANGED:
+                        await _reconcile_status_change(
+                            session, existing_beatmap, was_ranked=was_ranked, had_leaderboard=had_leaderboard
+                        )
+                    else:
+                        replay_filenames, owners = await _remove_old_scores(existing_beatmap)
+                        await session.flush()
+                        await _reconcile_status_change(
+                            session,
+                            existing_beatmap,
+                            was_ranked=was_ranked,
+                            had_leaderboard=had_leaderboard,
+                            revision_owners=owners,
+                        )
+                    await session.commit()
+                    # A storage failure cannot roll back committed map/statistics changes.
+                    for filename in replay_filenames:
+                        try:
+                            await storage_service.delete_file(filename)
+                        except Exception:
+                            logger.exception("Failed to delete obsolete replay {}; retry storage cleanup", filename)
                 await get_beatmapset_cache_service(get_redis()).invalidate_beatmap_lookup_cache(change.beatmap_id)
 
 

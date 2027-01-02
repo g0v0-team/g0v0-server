@@ -17,7 +17,7 @@ from app.helpers import camel_to_snake, utcnow
 from app.log import log
 from app.models.error import ErrorType, FieldMissingError, RequestError
 from app.models.events.score import ReplayUploadedEvent
-from app.models.playlist import PlaylistItem, WinCondition
+from app.models.playlist import PlaylistItem, WinCondition, validate_playlist_score_versions
 from app.models.room import MatchType, QueueMode, RoomCategory, RoomSource, RoomStatus
 from app.models.score import RULESETS_VERSION_HASH, GameMode, VersionEntry
 from app.plugins import hub
@@ -171,7 +171,18 @@ def _validate_playlist_items(items: list[dict[str, Any]]) -> None:
             )
 
         win_condition = item.get("win_condition", WinCondition.SCORE)
+        # Accept the same numeric string values as PlaylistItem, but validate
+        # the effective enum before any item is written.
+        if win_condition is not None:
+            try:
+                win_condition = WinCondition(int(win_condition) if isinstance(win_condition, str) else win_condition)
+            except (TypeError, ValueError) as exc:
+                raise RequestError(
+                    ErrorType.PLAYLIST_WIN_CONDITION_INVALID,
+                    {"error": f"Playlist item at index {idx} has invalid win_condition"},
+                ) from exc
         freestyle = item.get("freestyle", True)
+        validate_playlist_score_versions(item.get("required_mods", []), item.get("allowed_mods", []), win_condition)
         if freestyle and win_condition not in {WinCondition.SCORE, WinCondition.ACCURACY}:
             raise RequestError(
                 ErrorType.PLAYLIST_WIN_CONDITION_INVALID,
@@ -179,15 +190,11 @@ def _validate_playlist_items(items: list[dict[str, Any]]) -> None:
             )
 
 
-async def _create_room(db: Database, room_data: dict[str, Any]) -> tuple[Room, int]:
-    host_user_id = room_data.get("user_id", BANCHOBOT_ID)
+async def _create_room(db: Database, room_data: dict[str, Any], host_user_id: int) -> Room:
     match_type = room_data.get("match_type", "HeadToHead" if host_user_id != BANCHOBOT_ID else "Matchmaking")
     room_name = room_data.get("name", f"{match_type} room: {utcnow().isoformat()}")
     password = room_data.get("password")
     queue_mode = room_data.get("queue_mode", "HostOnly")
-
-    if not host_user_id or not isinstance(host_user_id, int):
-        raise FieldMissingError(["user_id"])
 
     await _validate_user_exists(db, host_user_id)
 
@@ -212,11 +219,11 @@ async def _create_room(db: Database, room_data: dict[str, Any]) -> tuple[Room, i
     await db.commit()
     await db.refresh(room)
 
-    return room, host_user_id
+    return room
 
 
-async def _add_playlist_items(db: Database, room_id: int, room_data: dict[str, Any], host_user_id: int) -> None:
-    """Add playlist items to the room."""
+def _prepare_playlist_items(room_data: dict[str, Any], host_user_id: int) -> list[PlaylistItem]:
+    """Normalize and validate every item before creating any room or chat resources."""
     initial_playlist = room_data.get("initial_playlist", [])
     legacy_playlist = room_data.get("playlist", [])
 
@@ -236,9 +243,8 @@ async def _add_playlist_items(db: Database, room_id: int, room_data: dict[str, A
     # Validate playlist items
     _validate_playlist_items(items_raw)
 
-    # Insert playlist items
-    for item_data in items_raw:
-        playlist_item = PlaylistItem(
+    return [
+        PlaylistItem(
             id=-1,  # Placeholder, will be assigned by add_to_db
             owner_id=item_data["owner_id"],
             ruleset_id=item_data["ruleset_id"],
@@ -253,6 +259,13 @@ async def _add_playlist_items(db: Database, room_id: int, room_data: dict[str, A
             star_rating=item_data["star_rating"],
             win_condition=item_data.get("win_condition", WinCondition.SCORE),  # Compatibility with non-osu-gu client.
         )
+        for item_data in items_raw
+    ]
+
+
+async def _add_playlist_items(db: Database, room_id: int, items: list[PlaylistItem]) -> None:
+    """Persist previously validated playlist items."""
+    for playlist_item in items:
         await DBPlaylist.add_to_db(playlist_item, room_id=room_id, session=db)
 
 
@@ -460,8 +473,13 @@ async def create_multiplayer_room(
 
         logger.debug(f"Creating room with data: {room_data}")
 
-        # Create room
-        room, host_user_id = await _create_room(db, room_data)
+        host_user_id = room_data.get("user_id", BANCHOBOT_ID)
+        if not host_user_id or not isinstance(host_user_id, int):
+            raise FieldMissingError(["user_id"])
+
+        playlist_items = _prepare_playlist_items(room_data, host_user_id)
+        # Create the room only after the complete playlist has been validated.
+        room = await _create_room(db, room_data, host_user_id)
         room_id = room.id
 
         try:
@@ -472,7 +490,7 @@ async def create_multiplayer_room(
             if host_user:
                 await server.batch_join_channel([host_user], channel)
             # Add playlist items
-            await _add_playlist_items(db, room_id, room_data, host_user_id)
+            await _add_playlist_items(db, room_id, playlist_items)
 
             # Add host as participant
             # await _add_host_as_participant(db, room_id, host_user_id)

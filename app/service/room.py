@@ -12,11 +12,18 @@ from app.database.room import APIUploadedRoom, Room
 from app.dependencies.fetcher import get_fetcher
 from app.helpers import utcnow
 from app.models.error import ErrorType, RequestError
+from app.models.playlist import validate_playlist_score_versions
 from app.models.room import MatchType, QueueMode, RoomCategory, RoomSource, RoomStatus
 
 from sqlalchemy import exists
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+
+def _validate_playlist_room_versions(playlist: list[Playlist]) -> None:
+    # Playlist rooms store no explicit win condition, i.e. score-based ranking.
+    for item in playlist:
+        validate_playlist_score_versions(item.required_mods, item.allowed_mods, None)
 
 
 async def create_playlist_room_from_api(session: AsyncSession, room: APIUploadedRoom, host_id: int) -> Room:
@@ -32,6 +39,7 @@ async def create_playlist_room_from_api(session: AsyncSession, room: APIUploaded
     """
     if room.category != RoomCategory.NORMAL or room.type != MatchType.PLAYLISTS:
         raise RequestError(ErrorType.INVALID_REQUEST)
+    _validate_playlist_room_versions(room.playlist)
     db_room = Room.model_validate({"host_id": host_id, **room.model_dump(exclude={"playlist", "channel_id"})})
     db_room.participant_count = 0
     db_room.source = RoomSource.LAZER
@@ -81,6 +89,7 @@ async def create_playlist_room(
         The created Room object.
     """
     playlist = playlist or []
+    _validate_playlist_room_versions(playlist)
     # An import can commit internally; resolve it before writing the room.
     await _ensure_playlist_beatmaps(session, playlist)
     starts_at = utcnow()
@@ -135,6 +144,7 @@ async def add_playlists_to_room(
         owner_id: Owner user ID.
         ensure_beatmaps: Whether the beatmap metadata may still need importing.
     """
+    _validate_playlist_room_versions(playlist)
     if ensure_beatmaps:
         await _ensure_playlist_beatmaps(session, playlist)
     for item in playlist:

@@ -22,6 +22,7 @@ from app.database import (
     ScoreProcessingJob,
     ScoreToken,
     ScoreTokenResp,
+    TotalScoreBestScore,
     User,
 )
 from app.database.counts import ReplayWatchedCount
@@ -61,12 +62,14 @@ from app.models.events.score import (
     SoloScoreCreatedEvent,
     SoloScoreSubmittedEvent,
 )
+from app.models.mods import normalize_direct_rate
 from app.models.playlist import WinCondition
 from app.models.room import RoomCategory, RoomSource
 from app.models.score import (
     GameMode,
     LeaderboardType,
     Rank,
+    ScoreVersion,
     SoloScoreSubmissionInfo,
 )
 from app.plugins import hub
@@ -119,6 +122,7 @@ async def submit_score(
     room_id: int | None = None,
     playlist_id: int | None = None,
     beatmap_id: int | None = None,
+    win_condition: WinCondition | None = None,
 ):
     """Submit a score using a score token.
 
@@ -131,6 +135,7 @@ async def submit_score(
         redis: Redis connection.
         room_id: Required room for a playlist submission, if any.
         playlist_id: Required playlist item for a playlist submission, if any.
+        win_condition: Criterion for the playlist item's best result.
         beatmap_id: Required path beatmap for a solo submission, if any.
 
     Returns:
@@ -212,7 +217,9 @@ async def submit_score(
         db.add(ScoreProcessingJob(score_id=score.id, stage="achievements"))
         if room_id is not None and playlist_id is not None and room is not None:
             is_realtime = room.category == RoomCategory.REALTIME
-            await process_playlist_best_score(room_id, playlist_id, user_id, score, is_realtime, db)
+            await process_playlist_best_score(
+                room_id, playlist_id, user_id, score, is_realtime, db, win_condition=win_condition
+            )
             if (
                 room.category == RoomCategory.DAILY_CHALLENGE
                 and room.host_id == BANCHOBOT_ID
@@ -286,6 +293,10 @@ async def _preload_beatmap_for_pp_calculation(beatmap_id: int) -> None:
 
 
 LeaderboardScoreType = ScoreModel.generate_typeddict(tuple(ScoreModel.DEFAULT_SCORE_INCLUDES)) | LegacyScoreResp
+LeaderboardMods = Annotated[list[str] | None, Query(alias="mods[]", description="Filter by mod acronyms")]
+IncludingMode = Annotated[bool, Query(description="Allow additional mods when filtering by acronym")]
+LeaderboardVersion = Annotated[ScoreVersion | None, Query(description="Override legacy_only and SV1/SV2 mods")]
+LegacyOnly = Annotated[bool | None, Query(description="Select SV1 unless score_version is specified")]
 
 
 class BeatmapUserScore(BaseModel):
@@ -306,7 +317,7 @@ class BeatmapScores(BaseModel):
     Attributes:
         scores: List of scores on the leaderboard.
         user_score: The current user's score (if any).
-        score_count: Total number of scores on the leaderboard.
+        score_count: Number of distinct players on the filtered leaderboard before applying the limit.
     """
 
     scores: list[LeaderboardScoreType]  # pyright: ignore[reportInvalidTypeForm]
@@ -336,12 +347,11 @@ async def get_beatmap_scores(
     api_version: APIVersion,
     beatmap_id: Annotated[int, Path(description="Beatmap ID")],
     mode: Annotated[GameMode, Query(description="Specified ruleset")],
-    mods: Annotated[
-        list[str],
-        Query(default_factory=set, alias="mods[]", description="Filter by mods (optional, multiple values)"),
-    ],
     current_user: Annotated[User | None, Security(get_optional_user, scopes=["public"])],
-    legacy_only: Annotated[bool | None, Query(description="Whether to only query Stable scores")] = None,
+    mods: LeaderboardMods = None,
+    use_including_mode: IncludingMode = False,
+    score_version: LeaderboardVersion = None,
+    legacy_only: LegacyOnly = None,
     type: Annotated[
         LeaderboardType,
         Query(
@@ -358,22 +368,29 @@ async def get_beatmap_scores(
         beatmap_id: The beatmap ID.
         mode: The game mode.
         mods: Optional mod filter.
+        use_including_mode: Include scores with additional mods.
+        score_version: Override the version inferred from legacy_only or mods.
         current_user: The authenticated user.
-        legacy_only: Whether to only query Stable scores.
+        legacy_only: Select SV1 when true and score_version is omitted.
         type: Leaderboard type filter.
         limit: Maximum number of results.
 
     Returns:
         dict: Leaderboard scores with user score and count.
     """
-    all_scores, user_score, count = await get_leaderboard(
+    if (not current_user or not current_user.is_supporter) and any(mod not in ScoreVersion for mod in mods or []):
+        return {"scores": [], "user_score": None, "score_count": 0}
+    all_scores, user_score, position, count = await get_leaderboard(
         db,
         beatmap_id,
         mode,
         type=type,
         user=current_user,
         limit=limit,
-        mods=sorted(mods),
+        mods=mods,
+        use_including_mode=use_including_mode,
+        score_version=score_version,
+        legacy_only=legacy_only,
     )
 
     user_score_resp = (
@@ -383,23 +400,7 @@ async def get_beatmap_scores(
         "scores": [
             await score.to_resp(db, api_version, includes=ScoreModel.DEFAULT_SCORE_INCLUDES) for score in all_scores
         ],
-        "user_score": (
-            {
-                "score": user_score_resp,
-                "position": (
-                    await get_score_position_by_id(
-                        db,
-                        user_score.beatmap_id,
-                        user_score.id,
-                        mode=user_score.gamemode,
-                        user=user_score.user,
-                    )
-                    or 0
-                ),
-            }
-            if user_score and user_score_resp
-            else None
-        ),
+        "user_score": {"score": user_score_resp, "position": position} if user_score_resp else None,
         "score_count": count,
     }
 
@@ -427,9 +428,12 @@ async def get_user_beatmap_score(
     beatmap_id: Annotated[int, Path(description="Beatmap ID")],
     user_id: Annotated[int, Path(description="User ID")],
     current_user: Annotated[User | None, Security(get_optional_user, scopes=["public"])],
-    legacy_only: Annotated[bool | None, Query(description="Whether to only query Stable scores")] = None,
+    legacy_only: LegacyOnly = None,
     mode: Annotated[GameMode | None, Query(description="Specified ruleset (optional)")] = None,
-    mods: Annotated[str | None, Query(description="Filter by mods (not implemented)")] = None,
+    mods: LeaderboardMods = None,
+    legacy_mods: Annotated[list[str] | None, Query(alias="mods", deprecated=True)] = None,
+    use_including_mode: IncludingMode = False,
+    score_version: LeaderboardVersion = None,
 ):
     """Get user's best score on a beatmap.
 
@@ -439,9 +443,12 @@ async def get_user_beatmap_score(
         beatmap_id: The beatmap ID.
         user_id: The user ID.
         current_user: The authenticated user.
-        legacy_only: Whether to only query Stable scores.
+        legacy_only: Select SV1 when true and score_version is omitted.
         mode: Optional game mode filter.
-        mods: Mod filter (not implemented).
+        mods: Optional mod filter.
+        legacy_mods: Alias for mods[].
+        use_including_mode: Include scores with additional mods.
+        score_version: Override the version inferred from legacy_only or mods.
 
     Returns:
         dict: User's best score with position.
@@ -449,16 +456,20 @@ async def get_user_beatmap_score(
     Raises:
         RequestError: If the score is not found.
     """
+    mods = mods or legacy_mods
+    # Prefer the published leaderboard entry, falling back to a passed score on unranked maps.
     user_score = (
         await db.exec(
             select(Score)
+            .outerjoin(TotalScoreBestScore, col(TotalScoreBestScore.score_id) == Score.id)
             .where(
-                Score.gamemode == mode if mode is not None else True,
+                Score.gamemode == mode.to_special_mode(mods or []) if mode is not None else True,
                 Score.beatmap_id == beatmap_id,
                 Score.user_id == user_id,
                 col(Score.passed).is_(True),
+                Score.leaderboard_mods_query(mods, use_including_mode, score_version, legacy_only),
             )
-            .order_by(col(Score.total_score).desc())
+            .order_by(col(TotalScoreBestScore.total_score).desc(), col(Score.total_score).desc(), col(Score.id))
             .limit(1)
         )
     ).first()
@@ -477,7 +488,11 @@ async def get_user_beatmap_score(
                     user_score.beatmap_id,
                     user_score.id,
                     mode=user_score.gamemode,
-                    user=user_score.user,
+                    user=current_user,
+                    mods=mods,
+                    use_including_mode=use_including_mode,
+                    score_version=score_version,
+                    legacy_only=legacy_only,
                 )
                 or 0
             ),
@@ -508,9 +523,12 @@ async def get_user_all_beatmap_scores(
     beatmap_id: Annotated[int, Path(description="Beatmap ID")],
     user_id: Annotated[int, Path(description="User ID")],
     current_user: Annotated[User | None, Security(get_optional_user, scopes=["public"])],
-    legacy_only: Annotated[bool | None, Query(description="Whether to only query Stable scores")] = None,
+    legacy_only: LegacyOnly = None,
     ruleset: Annotated[GameMode | None, Query(description="Defaults to the beatmap's ruleset")] = None,
     mode: Annotated[GameMode | None, Query(deprecated=True, description="Alias used when ruleset is omitted")] = None,
+    mods: LeaderboardMods = None,
+    use_including_mode: IncludingMode = False,
+    score_version: LeaderboardVersion = None,
 ):
     """Get all user scores on a beatmap.
 
@@ -520,27 +538,33 @@ async def get_user_all_beatmap_scores(
         beatmap_id: The beatmap ID.
         user_id: The user ID.
         current_user: The authenticated user.
-        legacy_only: Whether to only query Stable scores.
+        legacy_only: Select SV1 when true and score_version is omitted.
         ruleset: Optional game mode filter.
         mode: Deprecated alias for ruleset.
+        mods: Optional mod filter.
+        use_including_mode: Include scores with additional mods.
+        score_version: Optionally limit score history to a scoring version.
 
     Returns:
         dict: The user's scores for this beatmap and ruleset.
     """
-    selected_ruleset = ruleset or mode or select(Beatmap.mode).where(Beatmap.id == beatmap_id).scalar_subquery()
-    all_user_scores = (
-        await db.exec(
-            select(Score)
-            .where(
-                col(Score.gamemode) == selected_ruleset,
-                Score.beatmap_id == beatmap_id,
-                Score.user_id == user_id,
-                col(Score.passed).is_(True),
-                ~User.is_restricted_query(col(Score.user_id)),
-            )
-            .order_by(col(Score.total_score).desc())
-        )
-    ).all()
+    selected_ruleset = ruleset or mode
+    if selected_ruleset is None:
+        selected_ruleset = (await db.exec(select(Beatmap.mode).where(Beatmap.id == beatmap_id))).first()
+    if selected_ruleset is None:
+        return {"scores": []}
+    query = select(Score).where(
+        col(Score.gamemode) == GameMode(selected_ruleset).to_special_mode(mods or []),
+        Score.beatmap_id == beatmap_id,
+        Score.user_id == user_id,
+        col(Score.passed).is_(True),
+        ~User.is_restricted_query(col(Score.user_id)),
+    )
+    if score_version or legacy_only or ScoreVersion.from_mods(mods or []):
+        query = query.where(Score.leaderboard_mods_query(mods, use_including_mode, score_version, legacy_only))
+    elif mods:
+        query = query.where(Score.has_mods_query(mods, use_including_mode=use_including_mode))
+    all_user_scores = (await db.exec(query.order_by(col(Score.total_score).desc()))).all()
 
     return {
         "scores": [
@@ -1069,11 +1093,23 @@ async def submit_playlist_score(
     if not item:
         raise RequestError(ErrorType.PLAYLIST_ITEM_NOT_FOUND)
     submitted_mods = {mod["acronym"]: mod for mod in info.mods}
+    # Score-based playlist rankings compare raw totals. Version mods must be
+    # required for every player, not selected independently as optional mods.
+    if item.win_condition in {None, WinCondition.SCORE}:
+        required_version = ScoreVersion.from_mods([mod["acronym"] for mod in item.required_mods])
+        submitted_version = ScoreVersion.from_mods(list(submitted_mods))
+        if submitted_version != required_version:
+            raise RequestError(ErrorType.PLAYLIST_SCORE_VERSION_MISMATCH)
     for required_mod in item.required_mods:
         submitted_mod = submitted_mods.get(required_mod["acronym"])
         if submitted_mod is None:
             raise RequestError(ErrorType.REQUIRED_MODS_MISSING)
-        required_settings = required_mod.get("settings") or {}
+        # Older playlist configurations may store fixed rates as strings.
+        # Compare the same normalized values used by score submissions.
+        try:
+            required_settings = normalize_direct_rate(required_mod).get("settings") or {}
+        except ValueError as exc:
+            raise RequestError(ErrorType.REQUIRED_MODS_MISSING) from exc
         if required_settings:
             submitted_settings = submitted_mod.get("settings") or {}
             if any(k not in submitted_settings or submitted_settings[k] != v for k, v in required_settings.items()):
@@ -1087,6 +1123,7 @@ async def submit_playlist_score(
         redis,
         room_id=room_id,
         playlist_id=playlist_id,
+        win_condition=item.win_condition,
     )
 
 

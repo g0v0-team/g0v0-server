@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from app.models.mods import APIMod
-from app.models.playlist import PlaylistItem, WinCondition
+from app.models.playlist import PlaylistItem, WinCondition, validate_playlist_score_versions
 
 from ._base import DatabaseModel, OnDemand, ondemand
 from .beatmap import Beatmap, BeatmapDict, BeatmapModel
@@ -146,6 +146,7 @@ class Playlist(PlaylistModel, table=True):
 
     @classmethod
     async def from_model(cls, playlist: PlaylistItem, room_id: int) -> "Playlist":
+        validate_playlist_score_versions(playlist.required_mods, playlist.allowed_mods, playlist.win_condition)
         return cls(
             owner_id=playlist.owner_id,
             ruleset_id=playlist.ruleset_id,
@@ -162,6 +163,7 @@ class Playlist(PlaylistModel, table=True):
 
     @classmethod
     async def update(cls, playlist: PlaylistItem, room_id: int, session: AsyncSession):
+        validate_playlist_score_versions(playlist.required_mods, playlist.allowed_mods, playlist.win_condition)
         db_playlist = await session.exec(select(cls).where(cls.id == playlist.id, cls.room_id == room_id))
         db_playlist = db_playlist.first()
         if db_playlist is None:

@@ -1382,15 +1382,33 @@
         "AlwaysValidForSubmission": true
       },
       {
+        "Acronym": "SV1",
+        "Name": "Score V1",
+        "Description": "Play with the ScoreV1 scoring algorithm.",
+        "Type": "Conversion",
+        "Settings": [],
+        "IncompatibleMods": [
+          "SV2"
+        ],
+        "RequiresConfiguration": false,
+        "UserPlayable": true,
+        "ValidForMultiplayer": true,
+        "ValidForFreestyleAsRequiredMod": false,
+        "ValidForMultiplayerAsFreeMod": false,
+        "AlwaysValidForSubmission": false
+      },
+      {
         "Acronym": "SV2",
         "Name": "Score V2",
-        "Description": "Score set on earlier osu! versions with the V2 scoring algorithm active.",
-        "Type": "System",
+        "Description": "Play with the ScoreV2 scoring algorithm.",
+        "Type": "Conversion",
         "Settings": [],
-        "IncompatibleMods": [],
+        "IncompatibleMods": [
+          "SV1"
+        ],
         "RequiresConfiguration": false,
-        "UserPlayable": false,
-        "ValidForMultiplayer": false,
+        "UserPlayable": true,
+        "ValidForMultiplayer": true,
         "ValidForFreestyleAsRequiredMod": false,
         "ValidForMultiplayerAsFreeMod": false,
         "AlwaysValidForSubmission": false

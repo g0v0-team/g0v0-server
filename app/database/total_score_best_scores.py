@@ -5,7 +5,7 @@ This module tracks users' best total scores for each beatmap/mode combination.
 
 from typing import TYPE_CHECKING
 
-from app.calculating import calculate_score_to_level
+from app.config import settings
 from app.models.score import GameMode, Rank
 
 from .statistics import UserStatistics
@@ -13,7 +13,7 @@ from .user import User
 
 from sqlalchemy import Index
 from sqlalchemy.orm import Mapped
-from sqlmodel import JSON, BigInteger, Column, Field, ForeignKey, Integer, Relationship, SQLModel, col, func, select
+from sqlmodel import JSON, BigInteger, Column, Field, ForeignKey, Integer, Relationship, SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -50,40 +50,26 @@ class TotalScoreBestScore(SQLModel, table=True):
     )
     beatmap: Mapped["Beatmap"] = Relationship()
 
-    async def delete(self, session: AsyncSession):
-        from .score import Score
+    async def delete(self, session: AsyncSession, replacement: "Score | None" = None):
+        from .score import get_user_best_score_in_beatmap
 
-        statistics = await session.exec(
-            select(UserStatistics).where(UserStatistics.user_id == self.user_id, UserStatistics.mode == self.gamemode)
-        )
-        statistics = statistics.first()
-        if statistics:
-            # Use display score from the referenced score for consistency with current scoring mode
-            display_score = self.score.get_display_score()
-            statistics.total_score -= display_score
-            statistics.ranked_score -= display_score
-            statistics.level_current = calculate_score_to_level(statistics.total_score)
-            match self.rank:
-                case Rank.X:
-                    statistics.grade_ss -= 1
-                case Rank.XH:
-                    statistics.grade_ssh -= 1
-                case Rank.S:
-                    statistics.grade_s -= 1
-                case Rank.SH:
-                    statistics.grade_sh -= 1
-                case Rank.A:
-                    statistics.grade_a -= 1
-
-            max_combo = (
-                await session.exec(
-                    select(func.max(Score.max_combo)).where(
-                        Score.user_id == self.user_id,
-                        col(Score.id).in_(select(TotalScoreBestScore.score_id)),
-                        Score.gamemode == self.gamemode,
+        score = self.score
+        if score.score_version is None:
+            statistics = await session.get(UserStatistics, (self.user_id, self.gamemode))
+            if statistics:
+                beatmap = await score.awaitable_attrs.beatmap
+                if beatmap.beatmap_status.ranked() or settings.enable_all_beatmap_pp:
+                    other = await get_user_best_score_in_beatmap(
+                        session, self.beatmap_id, self.user_id, self.gamemode, exclude_id=self.score_id
                     )
-                )
-            ).first()
-            statistics.maximum_combo = max(0, max_combo or 0)
+                    if score.beats(other):
+                        next_best = other.score if other else None
+                        if replacement and replacement.beats(other):
+                            next_best = replacement
+                        statistics.replace_ranked_best(score, next_best)
+                if score.max_combo == statistics.maximum_combo:
+                    await statistics.update_maximum_combo(session, score.id)
 
+        if replacement:
+            session.add(replacement.to_total_best())
         await session.delete(self)
