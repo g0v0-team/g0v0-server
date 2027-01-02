@@ -18,6 +18,7 @@ from app.database.beatmap import calculate_beatmap_attributes
 from app.dependencies.database import Database, Redis
 from app.dependencies.fetcher import Fetcher
 from app.dependencies.user import get_optional_user
+from app.fetcher._base import TokenAuthError
 from app.helpers import api_doc, asset_proxy_response
 from app.models.error import ErrorType, RequestError
 from app.models.mods import APIMod, int_to_mods
@@ -178,6 +179,9 @@ async def batch_get_beatmaps(
                 if bid in missing:
                     try:
                         await Beatmap.get_or_fetch(db, fetcher, bid=bid)
+                    except TokenAuthError:
+                        # A failed token refresh affects every remaining upstream lookup.
+                        break
                     except HTTPError:
                         continue
                     except ValueError:

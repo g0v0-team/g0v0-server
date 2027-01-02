@@ -117,7 +117,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                         beatmap_id=5,
                         gamemode=mode,
                         map_md5=checksum,
-                        ranked=True,
+                        ranked=sid != 2,
                         processed=True,
                         passed=passed,
                         pp=pp,

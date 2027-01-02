@@ -18,6 +18,12 @@ from app.helpers import bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
 MESSAGE_COUNTER = "global_message_id_counter"
+_INCREMENT_IF_PRESENT = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return redis.call('INCR', KEYS[1])
+end
+return nil
+"""
 
 
 class RedisMessageSystem:
@@ -147,7 +153,9 @@ class RedisMessageSystem:
         """Reserve a global ID for both queued messages and direct database writes."""
         if not self._counter_ready:
             await self._initialize_message_counter()
-        message_id = await self.redis.incr(MESSAGE_COUNTER)
+        # A bare INCR would silently restart at 1 if Redis lost the key.
+        while (message_id := await self.redis.eval(_INCREMENT_IF_PRESENT, 1, MESSAGE_COUNTER)) is None:
+            await self._initialize_message_counter()
 
         # Also update channel's last message ID for client state sync
         await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
@@ -357,11 +365,11 @@ class RedisMessageSystem:
             logger.error(f"Failed to initialize message counter: {e}")
 
     async def _initialize_message_counter(self):
-        """Synchronize the counter once before issuing IDs, retrying on the next call after failure."""
+        """Synchronize the counter at startup and after Redis loses the key."""
         from sqlmodel import func, select
 
         async with self._counter_lock:
-            if self._counter_ready:
+            if self._counter_ready and await self.redis.exists(MESSAGE_COUNTER):
                 return
 
             async with with_db() as session:
@@ -370,8 +378,8 @@ class RedisMessageSystem:
 
             # WATCH retries this callback if another worker increments the counter before EXEC.
             async def raise_floor(pipe):
-                current = int(await pipe.get(MESSAGE_COUNTER) or 0)
-                if current >= max_id:
+                current = await pipe.get(MESSAGE_COUNTER)
+                if current is not None and int(current) >= max_id:
                     await pipe.unwatch()
                     return
                 pipe.multi()

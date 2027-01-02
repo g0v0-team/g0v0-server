@@ -114,13 +114,35 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
         with patch("app.service.redis_message_system.with_db", return_value=session):
             results = await asyncio.gather(system.allocate_message_id(5), return_exceptions=True)
             assert isinstance(results[0], ConnectionError)
-            system.redis.incr.assert_not_awaited()
+            system.redis.eval.assert_not_awaited()
             system.redis.transaction.side_effect = transaction
-            system.redis.incr.side_effect = [31, 32]
+            system.redis.eval.side_effect = [31, 32]
             ids = await asyncio.gather(system.allocate_message_id(5), system.allocate_message_id(7))
             assert sorted(ids) == [31, 32]
             assert session.exec.await_count == 2
             assert system.redis.transaction.await_count == 2
+
+    async def test_counter_restores_sql_floor_after_redis_key_loss(self):
+        system = RedisMessageSystem()
+        system.redis = AsyncMock()
+        system.redis.eval.side_effect = [None, 41, 42]
+        system.redis.exists.return_value = 0
+        system._counter_ready = True
+        pipe = Mock(get=AsyncMock(return_value=None))
+        session = AsyncMock()
+        session.exec.return_value = Mock(one=Mock(return_value=40))
+
+        async def transaction(update, key):
+            assert key == MESSAGE_COUNTER
+            await update(pipe)
+
+        system.redis.transaction.side_effect = transaction
+        with patch("app.service.redis_message_system.with_db") as db:
+            db.return_value.__aenter__.return_value = session
+            assert await system.allocate_message_id(5) == 41
+            assert await system.allocate_message_id(7) == 42
+        pipe.set.assert_called_once_with(MESSAGE_COUNTER, 40)
+        session.exec.assert_awaited_once()
 
     async def test_bot_and_pm_share_counter_with_queued_messages(self):
         channel = ChatChannel(channel_id=5, channel_name="pm_7_9", type=ChannelType.PM, description="")
@@ -130,7 +152,7 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
         user = User(id=7, username="sender")
         system = RedisMessageSystem()
         system.redis = AsyncMock()
-        system.redis.incr.side_effect = [1, 2, 3]
+        system.redis.eval.side_effect = [1, 2, 3]
         with (
             patch("app.service.redis_message_system.with_db") as db,
             patch("app.router.notification.banchobot.redis_message_system", system),

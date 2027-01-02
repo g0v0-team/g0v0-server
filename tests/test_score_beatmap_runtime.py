@@ -15,6 +15,7 @@ from sqlmodel import Session, col
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
     from app.database import Beatmap, BeatmapModel, Beatmapset, Score, SearchBeatmapsetsResp, User
     from app.database.score import get_top_scores_page
+    from app.fetcher._base import TokenAuthError
     from app.models.beatmap import BeatmapRankStatus, SearchQueryModel
     from app.models.error import ErrorType, RequestError
     from app.models.score import GameMode
@@ -301,6 +302,17 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
         assert max_active == 1
         assert get_or_fetch.await_count == 4
         db.rollback.assert_awaited_once()
+
+    async def test_batch_returns_local_beatmaps_when_token_refresh_fails(self):
+        db = AsyncMock()
+        db.exec.return_value = Mock(all=Mock(return_value=[Beatmap(id=1)]), first=Mock(return_value=None))
+        fetcher = AsyncMock()
+        fetcher.get_beatmap.side_effect = TokenAuthError("refresh failed")
+        with patch.object(BeatmapModel, "transform", side_effect=lambda bm, **_kw: bm.id):
+            result = await batch_get_beatmaps(db, [1, 2, 3], None, fetcher)
+        assert result == {"beatmaps": [1]}
+        fetcher.get_beatmap.assert_awaited_once_with(2, None)
+        assert db.exec.await_count == 3
 
     async def test_zero_beatmap_id_is_not_fetched(self):
         db = AsyncMock()

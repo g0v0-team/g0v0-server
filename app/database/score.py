@@ -1266,10 +1266,12 @@ async def rebuild_beatmap_best_pp(session: AsyncSession, user_id: int, mode: Gam
     if beatmap is None:
         return
     previous = await get_user_best_pp_in_beatmap(session, beatmap_id, user_id, mode)
-    # An existing best is already eligible, including legacy rows without the ranked flag.
-    ranked = col(Score.ranked).is_(True)
+    # A map can gain PP eligibility after the score was submitted.
+    eligible = col(Score.ranked).is_(True)
+    if beatmap.beatmap_status.has_pp() or settings.enable_all_beatmap_pp:
+        eligible = eligible | (col(Score.pp) > 0)
     if previous is not None:
-        ranked = ranked | (col(Score.id) == previous.score_id)
+        eligible = eligible | (col(Score.id) == previous.score_id)
     candidates = await session.exec(
         select(Score)
         .where(
@@ -1279,7 +1281,7 @@ async def rebuild_beatmap_best_pp(session: AsyncSession, user_id: int, mode: Gam
             Score.map_md5 == (beatmap.checksum or ""),
             col(Score.processed).is_(True),
             col(Score.passed).is_(True),
-            ranked,
+            eligible,
         )
         .order_by(col(Score.pp).desc(), col(Score.id))
     )
