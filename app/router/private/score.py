@@ -19,6 +19,7 @@ from app.models.error import ErrorType, RequestError
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
 from app.service.user_cache_service import refresh_user_cache_background
+from app.service.verification_service import lock_user
 
 from .router import router
 
@@ -44,6 +45,7 @@ if settings.allow_delete_scores:
         current_user: ClientUser,
         storage_service: StorageService,
     ):
+        await lock_user(session, current_user.id)
         if await current_user.is_restricted(session):
             # Avoid deleting evidence of cheating
             raise RequestError(ErrorType.ACCOUNT_RESTRICTED)

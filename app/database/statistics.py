@@ -8,8 +8,10 @@ from datetime import timedelta
 import math
 from typing import TYPE_CHECKING, ClassVar, NotRequired, TypedDict
 
+from app.config import settings
 from app.helpers import utcnow
-from app.models.score import GameMode
+from app.models.beatmap import BeatmapRankStatus
+from app.models.score import GameMode, Rank
 
 from ._base import DatabaseModel, included, ondemand
 from .rank_history import RankHistory
@@ -21,6 +23,7 @@ from sqlmodel import BigInteger, Column, Field, ForeignKey, Index, Integer, Rela
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
+    from .score import Score
     from .user import User, UserDict
 
 
@@ -169,6 +172,46 @@ class UserStatistics(AsyncAttrs, UserStatisticsModel, table=True):
     level_current: float = Field(default=1)
 
     user: Mapped["User"] = Relationship(back_populates="statistics")
+
+    def replace_ranked_best(self, previous: "Score | None", current: "Score | None") -> None:
+        """Apply the change in the standard board's winning score for one beatmap."""
+        for score, delta in ((previous, -1), (current, 1)):
+            if score is None:
+                continue
+            self.ranked_score += delta * score.get_display_score()
+            match score.rank:
+                case Rank.X:
+                    self.grade_ss += delta
+                case Rank.XH:
+                    self.grade_ssh += delta
+                case Rank.S:
+                    self.grade_s += delta
+                case Rank.SH:
+                    self.grade_sh += delta
+                case Rank.A:
+                    self.grade_a += delta
+
+    async def update_maximum_combo(self, session: AsyncSession, exclude_id: int) -> None:
+        from .beatmap import Beatmap
+        from .score import Score
+
+        query = (
+            select(func.max(Score.max_combo))
+            .join(Beatmap, col(Beatmap.id) == Score.beatmap_id)
+            .where(
+                Score.user_id == self.user_id,
+                Score.gamemode == self.mode,
+                Score.id != exclude_id,
+                col(Score.processed).is_(True),
+                col(Score.passed).is_(True),
+                Score.map_md5 == Beatmap.checksum,
+                col(Beatmap.deleted_at).is_(None),
+                Score.leaderboard_mods_query(None, False, None),
+            )
+        )
+        if not settings.enable_all_beatmap_pp:
+            query = query.where(col(Beatmap.beatmap_status).in_([s for s in BeatmapRankStatus if s.ranked()]))
+        self.maximum_combo = (await session.exec(query)).one() or 0
 
 
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:

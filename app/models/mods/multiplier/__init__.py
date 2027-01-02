@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 from ._base import ModMultiplierCalculator, ModMultiplierContext
 from .catch import CatchModMultiplierCalculator
 from .mania import ManiaModMultiplierCalculator
-from .osu import OsuModMultiplierCalculator
+from .osu import OsuModMultiplierCalculator, OsuScoreVersionMultiplier
 from .taiko import TaikoModMultiplierCalculator
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ __all__ = [
 def get_mod_multiplier_calculator(
     score: "Score", beatmap: "Beatmap", client_version: str = ""
 ) -> ModMultiplierCalculator:
-    from app.models.score import GameMode
+    from app.models.score import GameMode, ScoreVersion
 
     mode = score.gamemode.to_base_ruleset()
     context = ModMultiplierContext(
@@ -36,6 +36,8 @@ def get_mod_multiplier_calculator(
         ruleset_id=int(mode),
     )
     if mode == GameMode.OSU:
+        if version := ScoreVersion.from_mods([mod["acronym"] for mod in score.mods]):
+            return OsuScoreVersionMultiplier(context, version)
         return OsuModMultiplierCalculator(context)
     elif mode == GameMode.TAIKO:
         return TaikoModMultiplierCalculator(context)

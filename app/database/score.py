@@ -26,6 +26,7 @@ from app.const import NEW_SCORE_FORMAT_VER
 from app.helpers import utcnow
 from app.log import log
 from app.models.beatmap import BeatmapRankStatus
+from app.models.error import ErrorType, RequestError
 from app.models.events.score import ScoreDeletedEvent
 from app.models.model import (
     CurrentUserAttributes,
@@ -61,6 +62,7 @@ from .relationship import (
     RelationshipType,
 )
 from .score_token import ScoreToken
+from .statistics import UserStatistics
 from .team import TeamMember
 from .total_score_best_scores import TotalScoreBestScore
 from .user import User, UserDict, UserModel
@@ -370,9 +372,9 @@ class ScoreModel(AsyncAttrs, DatabaseModel[ScoreDict]):
     @staticmethod
     async def legacy_total_score(
         _session: AsyncSession,
-        _score: "Score",
+        score: "Score",
     ) -> int:
-        return 0
+        return score.total_score if score.score_version == ScoreVersion.SV1 else 0
 
     @classmethod
     @lru_cache
@@ -515,6 +517,28 @@ class Score(ScoreModel, table=True):
     def score_version(self) -> ScoreVersion | None:
         return ScoreVersion.from_mods(mod_to_save(self.mods))
 
+    def beats(self, best: "Score | TotalScoreBestScore | None") -> bool:
+        if best is None:
+            return True
+        if self.total_score != best.total_score:
+            return self.total_score > best.total_score
+        best_id = best.id if isinstance(best, Score) else best.score_id
+        return self.id < best_id
+
+    def to_total_best(self) -> TotalScoreBestScore:
+        return TotalScoreBestScore(
+            user_id=self.user_id,
+            beatmap_id=self.beatmap_id,
+            gamemode=self.gamemode,
+            score_id=self.id,
+            total_score=self.total_score,
+            rank=self.rank,
+            mods=mod_to_save(self.mods),
+        )
+
+    def is_current(self, beatmap: Beatmap) -> bool:
+        return beatmap.deleted_at is None and self.map_md5 == beatmap.checksum
+
     @classmethod
     def score_version_query(cls):
         return case(
@@ -565,6 +589,8 @@ class Score(ScoreModel, table=True):
         Returns:
             The display score in the requested scoring mode
         """
+        if self.score_version is not None:
+            return self.total_score
         if mode is None:
             mode = settings.scoring_mode
 
@@ -589,9 +615,36 @@ class Score(ScoreModel, table=True):
     ):
         data = self.to_score_data()
 
-        if await self.awaitable_attrs.best_score:
-            assert self.best_score is not None
-            await self.best_score.delete(session)
+        best = await self.awaitable_attrs.best_score
+        if self.processed and self.score_version is None:
+            statistics = await session.get(UserStatistics, (self.user_id, self.gamemode))
+            if statistics:
+                statistics.total_score -= self.get_display_score()
+                statistics.level_current = calculate_score_to_level(statistics.total_score)
+                if not best and self.passed and self.max_combo == statistics.maximum_combo:
+                    await statistics.update_maximum_combo(session, self.id)
+        if best:
+            beatmap = await self.awaitable_attrs.beatmap
+            replacement = None
+            if self.is_current(beatmap):
+                replacement = (
+                    await session.exec(
+                        select(Score)
+                        .where(
+                            Score.user_id == self.user_id,
+                            Score.gamemode == self.gamemode,
+                            Score.beatmap_id == self.beatmap_id,
+                            Score.map_md5 == beatmap.checksum,
+                            Score.id != self.id,
+                            col(Score.processed).is_(True),
+                            col(Score.passed).is_(True),
+                            Score.has_mods_query(mod_to_save(self.mods)),
+                        )
+                        .order_by(col(Score.total_score).desc(), col(Score.id))
+                        .limit(1)
+                    )
+                ).first()
+            await best.delete(session, replacement)
             await session.refresh(self)
         if await self.awaitable_attrs.ranked_score:
             assert self.ranked_score is not None
@@ -909,14 +962,18 @@ async def get_user_best_score_in_beatmap(
     beatmap: int,
     user: int,
     mode: GameMode | None = None,
+    score_version: ScoreVersion | None = None,
+    exclude_id: int | None = None,
 ) -> TotalScoreBestScore | None:
-    """Get the user's best score for a specific beatmap and mode.
+    """Get the user's best score on one version's board.
 
     Args:
         session: The database session to use for the query.
         beatmap: The ID of the beatmap for which to retrieve the best score.
         user: The ID of the user for whom to retrieve the best score.
         mode: The game mode for which to retrieve the best score. If None, retrieves the best score across all modes.
+        score_version: Board to query, defaulting to standard scoring.
+        exclude_id: Score being removed from the board.
 
     Returns:
         The user's best score for the specified beatmap and mode, or None if not found.
@@ -928,8 +985,11 @@ async def get_user_best_score_in_beatmap(
                 TotalScoreBestScore.gamemode == mode if mode is not None else true(),
                 TotalScoreBestScore.beatmap_id == beatmap,
                 TotalScoreBestScore.user_id == user,
+                col(TotalScoreBestScore.score).has(Score.leaderboard_mods_query(None, False, score_version)),
+                TotalScoreBestScore.score_id != exclude_id if exclude_id is not None else true(),
             )
-            .order_by(col(TotalScoreBestScore.total_score).desc())
+            .order_by(col(TotalScoreBestScore.total_score).desc(), col(TotalScoreBestScore.score_id))
+            .limit(1)
         )
     ).first()
 
@@ -962,7 +1022,8 @@ async def get_user_best_score_with_mod_in_beatmap(
                 TotalScoreBestScore.user_id == user,
                 col(TotalScoreBestScore.score).has(Score.has_mods_query(mod)),
             )
-            .order_by(col(TotalScoreBestScore.total_score).desc())
+            .order_by(col(TotalScoreBestScore.total_score).desc(), col(TotalScoreBestScore.score_id))
+            .limit(1)
         )
     ).first()
 
@@ -1178,6 +1239,48 @@ def calculate_playtime(score: "Score", beatmap_length: int) -> tuple[int, bool]:
     )
 
 
+def calculate_total_score(score: Score, beatmap: Beatmap, submission: SoloScoreSubmissionInfo | None = None) -> int:
+    """Apply the ruleset multiplier and preserve valid per-hit or final-rounding differences."""
+    version = score.score_version
+    if version and (score.type == "stable" or (submission is None and version == ScoreVersion.SV1)):
+        # The original hit sequence and spinner bonuses are unavailable during a rebuild.
+        return score.total_score
+    try:
+        multiplier = get_mod_multiplier_calculator(score, beatmap, score.client_version).calculate()
+    except NotImplementedError:
+        multiplier = 1.0
+    raw = score.total_score_without_mods
+    if version is None or multiplier in (0, 1) or not raw:
+        return round(raw * multiplier)
+
+    if version == ScoreVersion.SV1 and submission is not None:
+        # Only the combo portion is multiplied. Each hit truncates its own combo bonus.
+        # A large tick can be a slider tick (10) or a head/repeat (30).
+        hits = score.n300 + score.n100 + score.n50
+        base = 300 * score.n300 + 100 * score.n100 + 50 * score.n50
+        base += 30 * ((score.nslider_tail_hit or 0) + (score.nsmall_tick_hit or 0))
+        base += 100 * submission.statistics.get(HitResult.SMALL_BONUS, 0)
+        base += 1100 * submission.statistics.get(HitResult.LARGE_BONUS, 0)
+        ticks = score.nlarge_tick_hit or 0
+        fixed_min = min(raw, base + 10 * ticks)
+        fixed_max = min(raw, base + 30 * ticks)
+        low, high = sorted(fixed + (raw - fixed) * multiplier for fixed in (fixed_min, fixed_max))
+        if max(fixed_min, math.floor(low) - hits) <= score.total_score <= math.ceil(high):
+            return score.total_score
+        raise RequestError(ErrorType.INVALID_REQUEST, {"field": "total_score"})
+
+    # SV2 rounds the raw and modded totals separately. The original float is within
+    # half a point of the raw integer, with ties rounded to even.
+    lower, upper = raw - 0.5, raw + 0.5
+    if raw % 2:
+        lower = math.nextafter(lower, raw)
+        upper = math.nextafter(upper, raw)
+    low, high = round(lower * multiplier), round(upper * multiplier)
+    if low <= score.total_score <= high:
+        return score.total_score
+    return round(raw * multiplier)
+
+
 async def process_score(
     user: User,
     beatmap: Beatmap,
@@ -1237,12 +1340,9 @@ async def process_score(
         client_version=score_token.client_version,
     )
 
-    try:
-        mod_multiplier_calculator = get_mod_multiplier_calculator(score, beatmap, score_token.client_version)
-        mod_multiplier = mod_multiplier_calculator.calculate()
-    except NotImplementedError:
-        mod_multiplier = 1.0
-    score.total_score = round(score.total_score_without_mods * mod_multiplier)
+    if score.score_version is not None:
+        score.ranked = False
+    score.total_score = calculate_total_score(score, beatmap, info)
 
     try:
         score.accuracy = calculate_accuracy(score)
@@ -1315,7 +1415,25 @@ async def _process_score_pp(score: "Score", session: AsyncSession, redis: Redis,
         )
 
 
-async def _process_score_events(score: "Score", session: AsyncSession):
+async def _previous_leader(score: Score, session: AsyncSession) -> User | None:
+    # Read the published winner before replacing the player's mod-specific best.
+    return (
+        await session.exec(
+            select(User)
+            .join(TotalScoreBestScore, col(TotalScoreBestScore.user_id) == User.id)
+            .where(
+                TotalScoreBestScore.beatmap_id == score.beatmap_id,
+                TotalScoreBestScore.gamemode == score.gamemode,
+                col(TotalScoreBestScore.score).has(Score.leaderboard_mods_query(None, False, score.score_version)),
+                ~User.is_restricted_query(col(TotalScoreBestScore.user_id)),
+            )
+            .order_by(col(TotalScoreBestScore.total_score).desc(), col(TotalScoreBestScore.score_id))
+            .limit(1)
+        )
+    ).first()
+
+
+async def _process_score_events(score: "Score", session: AsyncSession, displaced_user: User | None):
     total_users = (await session.exec(select(func.count()).select_from(User))).one()
     rank_global = await get_score_position_by_id(
         session, score.beatmap_id, score.id, mode=score.gamemode, user=score.user, score_version=score.score_version
@@ -1364,55 +1482,57 @@ async def _process_score_events(score: "Score", session: AsyncSession):
             score_id=score.id,
             rank=rank_global,
         )
-    if rank_global == 1:
-        # The previous leader may have beaten their own score, which is no longer in the best-score table.
-        displaced_user = (
-            await session.exec(
-                select(User)
-                .join(Score, col(Score.user_id) == User.id)
-                .where(
-                    Score.beatmap_id == score.beatmap_id,
-                    Score.gamemode == score.gamemode,
-                    Score.id != score.id,
-                    col(Score.passed).is_(True),
-                    col(Score.processed).is_(True),
-                    Score.leaderboard_mods_query(None, False, score.score_version),
-                    ~User.is_restricted_query(col(Score.user_id)),
-                )
-                .order_by(col(Score.total_score).desc(), col(Score.id))
-                .limit(1)
-            )
-        ).first()
-        if displaced_user and displaced_user.id != score.user_id:
-            rank_lost_event = Event(
-                created_at=utcnow(),
-                type=EventType.RANK_LOST,
-                user_id=displaced_user.id,
-            )
-            rank_lost_event.event_payload = {
-                "mode": score.gamemode.readable(),
-                "beatmap": {
-                    "title": (
-                        f"{score.beatmap.beatmapset.artist} - {score.beatmap.beatmapset.title} "
-                        f"[{score.beatmap.version}]"
-                    ),
-                    "url": score.beatmap.url.replace("https://osu.ppy.sh/", settings.web_url),
-                },
-                "user": {
-                    "username": displaced_user.username,
-                    "url": settings.web_url + "users/" + str(displaced_user.id),
-                },
-            }
-            session.add(rank_lost_event)
-            logger.info(
-                "Registered rank lost event | displaced_user={user_id} new_score_id={score_id}",
-                user_id=displaced_user.id,
-                score_id=score.id,
-            )
+    if rank_global == 1 and displaced_user and displaced_user.id != score.user_id:
+        rank_lost_event = Event(
+            created_at=utcnow(),
+            type=EventType.RANK_LOST,
+            user_id=displaced_user.id,
+        )
+        rank_lost_event.event_payload = {
+            "mode": score.gamemode.readable(),
+            "beatmap": {
+                "title": (
+                    f"{score.beatmap.beatmapset.artist} - {score.beatmap.beatmapset.title} [{score.beatmap.version}]"
+                ),
+                "url": score.beatmap.url.replace("https://osu.ppy.sh/", settings.web_url),
+            },
+            "user": {
+                "username": displaced_user.username,
+                "url": settings.web_url + "users/" + str(displaced_user.id),
+            },
+        }
+        session.add(rank_lost_event)
+        logger.info(
+            "Registered rank lost event | displaced_user={user_id} new_score_id={score_id}",
+            user_id=displaced_user.id,
+            score_id=score.id,
+        )
     logger.debug(
         "Event processing committed for score {score_id}",
         score_id=score.id,
     )
+
+
+def rebuild_score_statistics(statistics: UserStatistics, scores: Sequence[Score]) -> None:
+    """Rebuild score aggregates from processed plays without changing play counts or PP."""
+    statistics.total_score = statistics.ranked_score = statistics.maximum_combo = 0
+    statistics.grade_ss = statistics.grade_ssh = statistics.grade_s = statistics.grade_sh = statistics.grade_a = 0
+    best: dict[int, Score] = {}
+    for score in scores:
+        if not score.processed or score.score_version is not None:
+            continue
+        statistics.total_score += score.get_display_score()
+        beatmap = score.beatmap
+        if not score.passed or not score.is_current(beatmap):
+            continue
+        if not (beatmap.beatmap_status.ranked() or settings.enable_all_beatmap_pp):
+            continue
+        statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
+        previous = best.get(score.beatmap_id)
+        if score.beats(previous):
+            best[score.beatmap_id] = score
+            statistics.replace_ranked_best(previous, score)
+    statistics.level_current = calculate_score_to_level(statistics.total_score)
 
 
 async def _process_statistics(
@@ -1421,22 +1541,14 @@ async def _process_statistics(
     score: "Score",
     beatmap_length: int,
     beatmap_status: BeatmapRankStatus,
-):
+) -> User | None:
+    version = score.score_version
+    current = score.is_current(score.beatmap)
     has_pp = beatmap_status.has_pp() or settings.enable_all_beatmap_pp
     ranked = beatmap_status.ranked() or settings.enable_all_beatmap_pp
     has_leaderboard = beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard
+    previous_leader = None
 
-    mod_for_save = mod_to_save(score.mods)
-    previous_score_best = await get_user_best_score_in_beatmap(session, score.beatmap_id, user.id, score.gamemode)
-    previous_score_best_mod = await get_user_best_score_with_mod_in_beatmap(
-        session, score.beatmap_id, user.id, mod_for_save, score.gamemode
-    )
-    logger.debug(
-        "Existing best scores for user {user_id} | global={global_id} mod={mod_id}",
-        user_id=user.id,
-        global_id=previous_score_best.score_id if previous_score_best else None,
-        mod_id=previous_score_best_mod.score_id if previous_score_best_mod else None,
-    )
     add_to_db = False
     played_on = score.ended_at.date()
     mouthly_playcount = (
@@ -1459,77 +1571,28 @@ async def _process_statistics(
     if statistics is None:
         raise ValueError(f"User {user.id} does not have statistics for mode {score.gamemode.value}")
 
-    # pc, pt, tth, tts
-    # Get display scores based on configured scoring mode
-    current_display_score = score.get_display_score()
-    previous_display_score = previous_score_best.score.get_display_score() if previous_score_best else 0
-
-    statistics.total_score += current_display_score
-    difference = current_display_score - previous_display_score
-    logger.debug(
-        "Score delta computed for {score_id}: {difference} (display score in {mode} mode)",
-        score_id=score.id,
-        difference=difference,
-        mode=settings.scoring_mode,
-    )
-    if difference > 0 and score.passed and ranked:
-        match score.rank:
-            case Rank.X:
-                statistics.grade_ss += 1
-            case Rank.XH:
-                statistics.grade_ssh += 1
-            case Rank.S:
-                statistics.grade_s += 1
-            case Rank.SH:
-                statistics.grade_sh += 1
-            case Rank.A:
-                statistics.grade_a += 1
-        if previous_score_best is not None:
-            match previous_score_best.rank:
-                case Rank.X:
-                    statistics.grade_ss -= 1
-                case Rank.XH:
-                    statistics.grade_ssh -= 1
-                case Rank.S:
-                    statistics.grade_s -= 1
-                case Rank.SH:
-                    statistics.grade_sh -= 1
-                case Rank.A:
-                    statistics.grade_a -= 1
-        statistics.ranked_score += difference
+    if version is None:
+        statistics.total_score += score.get_display_score()
         statistics.level_current = calculate_score_to_level(statistics.total_score)
-        statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
-    if score.passed and has_leaderboard:
-        # Each mod combination keeps its own best, even when another version sets a higher score.
-        if previous_score_best_mod is None:
-            session.add(
-                TotalScoreBestScore(
-                    user_id=user.id,
-                    beatmap_id=score.beatmap_id,
-                    gamemode=score.gamemode,
-                    score_id=score.id,
-                    total_score=score.total_score,
-                    rank=score.rank,
-                    mods=mod_for_save,
-                )
-            )
-            logger.info(
-                "Created new best score entry for user {user_id} | score_id={score_id} mods={mods}",
-                user_id=user.id,
-                score_id=score.id,
-                mods=mod_for_save,
-            )
+        if current and score.passed and ranked:
+            statistics.maximum_combo = max(statistics.maximum_combo, score.max_combo)
 
-        elif score.total_score > previous_score_best_mod.total_score:
-            previous_score_best_mod.total_score = score.total_score
-            previous_score_best_mod.rank = score.rank
-            previous_score_best_mod.score_id = score.id
-            logger.info(
-                "Replaced mod-specific best for user {user_id} | mods={mods} score_id={score_id}",
-                user_id=user.id,
-                mods=mod_for_save,
-                score_id=score.id,
+    if current and score.passed and has_leaderboard:
+        mod_for_save = mod_to_save(score.mods)
+        mod_best = await get_user_best_score_with_mod_in_beatmap(
+            session, score.beatmap_id, user.id, mod_for_save, score.gamemode
+        )
+        if score.beats(mod_best):
+            board_best = await get_user_best_score_in_beatmap(
+                session, score.beatmap_id, user.id, score.gamemode, version
             )
+            if score.beats(board_best):
+                previous_leader = await _previous_leader(score, session)
+                if version is None and ranked:
+                    statistics.replace_ranked_best(board_best.score if board_best else None, score)
+            if mod_best:
+                await session.delete(mod_best)
+            session.add(score.to_total_best())
 
     playtime, is_valid = calculate_playtime(score, beatmap_length)
     if is_valid:
@@ -1574,17 +1637,12 @@ async def _process_statistics(
         statistics.count_50 += nsmall_tick_hit
         statistics.count_100 += nlarge_tick_hit
 
-    if score.passed and has_pp:
+    if current and score.passed and has_pp and version is None:
         statistics.pp, statistics.hit_accuracy = await calculate_user_pp(session, statistics.user_id, score.gamemode)
 
     if add_to_db:
         session.add(mouthly_playcount)
-        logger.debug(
-            "Created monthly playcount record for user {user_id} ({year}-{month})",
-            user_id=user.id,
-            year=mouthly_playcount.year,
-            month=mouthly_playcount.month,
-        )
+    return previous_leader
 
 
 async def _process_beatmap_playcount(session: AsyncSession, beatmap_id: int, user_id: int):
@@ -1642,10 +1700,14 @@ async def process_user(
         user_id=user_id,
         beatmap_id=score.beatmap_id,
     )
+    beatmap = await score.awaitable_attrs.beatmap
+    if not score.is_current(beatmap):
+        # A queued submission may finish after the map was replaced.
+        score.ranked = False
     await _process_score_pp(score, session, redis, fetcher)
     await session.flush()
 
-    await _process_statistics(
+    previous_leader = await _process_statistics(
         session,
         user,
         score,
@@ -1654,8 +1716,7 @@ async def process_user(
     )
     score.processed = True
     await session.flush()
-    await score.awaitable_attrs.beatmap
-    await _process_score_events(score, session)
+    await _process_score_events(score, session, previous_leader)
     logger.info(
         "Finished processing score {score_id} for user {user_id}",
         score_id=score_id,

@@ -111,8 +111,11 @@ class TestBeatmapUserScores(IsolatedAsyncioTestCase):
             )
 
             async def execute(query):
-                ids = connection.execute(query.with_only_columns(col(Score.id))).scalars().all()
                 result = Mock()
+                if query.column_descriptions[0]["entity"] is Beatmap:
+                    result.first.return_value = connection.execute(query).scalar_one_or_none()
+                    return result
+                ids = connection.execute(query.with_only_columns(col(Score.id))).scalars().all()
                 result.all.return_value = [Mock(to_resp=AsyncMock(return_value={"id": score_id})) for score_id in ids]
                 return result
 

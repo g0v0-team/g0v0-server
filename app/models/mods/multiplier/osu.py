@@ -1,7 +1,13 @@
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
 from app.config import settings
 from app.models.mods.definition import get_default_setting
 
 from ._base import ModMultiplierCalculator, ModMultiplierContext, _ModWrapper, combination
+
+if TYPE_CHECKING:
+    from app.models.score import ScoreVersion
 
 
 class OsuModMultiplierCalculatorV1(ModMultiplierCalculator):
@@ -369,6 +375,51 @@ class OsuModMultiplierCalculatorV2(ModMultiplierCalculator):
 
     def sy(self) -> float:
         return 0.99
+
+
+class OsuScoreVersionMultiplier(ModMultiplierCalculator):
+    """Stable scoring uses separate multipliers, independent of the standard scoring configuration."""
+
+    def __init__(self, context: ModMultiplierContext, version: "ScoreVersion"):
+        super().__init__(context)
+        self.is_v2 = version == "SV2"
+
+    def _rate_multiplier(self, speed: float) -> float:
+        if speed >= 1:
+            return round(1 + (speed - 1) * (0.40 if self.is_v2 else 0.24), 4)
+        if speed > 0.75:
+            return round(0.30 + (speed - 0.75) * 2.8, 4)
+        return round(max(0.1, 0.30 - (0.75 - speed) * (0.8 if self.is_v2 else 1)), 4)
+
+    def calculate(self) -> float:
+        multipliers = {
+            "SV1": 1,
+            "SV2": 1,
+            "CL": 1,
+            "NF": 1 if self.is_v2 else 0.5,
+            "EZ": 0.5,
+            "HD": 1.06,
+            "HR": 1.10 if self.is_v2 else 1.06,
+            "FL": 1.12,
+            "SO": 0.9,
+            "RX": 0,
+            "AP": 0,
+        }
+        multiplier = 1.0
+        for mod in self.context.mods:
+            acronym = mod["acronym"]
+            if acronym in multipliers:
+                multiplier *= multipliers[acronym]
+            elif acronym in {"DT", "NC", "HT", "DC"}:
+                multiplier *= self._rate_multiplier(_ModWrapper(mod, 0).speed_change)
+            elif acronym in {"WU", "WD"}:
+                ramp = _ModWrapper(mod, 0)
+                low, high = sorted((ramp.initial_rate, ramp.final_rate))
+                multiplier *= round(0.8 * self._rate_multiplier(low) + 0.2 * self._rate_multiplier(high), 4)
+            else:
+                # The client evaluates other mods individually, without standard combination overrides.
+                multiplier *= OsuModMultiplierCalculatorV2(replace(self.context, mods=[mod])).calculate()
+        return round(multiplier, 4)
 
 
 OsuModMultiplierCalculator = (
