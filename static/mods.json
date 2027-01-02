@@ -1394,7 +1394,7 @@
         "UserPlayable": true,
         "ValidForMultiplayer": true,
         "ValidForFreestyleAsRequiredMod": false,
-        "ValidForMultiplayerAsFreeMod": true,
+        "ValidForMultiplayerAsFreeMod": false,
         "AlwaysValidForSubmission": false
       },
       {
@@ -1410,7 +1410,7 @@
         "UserPlayable": true,
         "ValidForMultiplayer": true,
         "ValidForFreestyleAsRequiredMod": false,
-        "ValidForMultiplayerAsFreeMod": true,
+        "ValidForMultiplayerAsFreeMod": false,
         "AlwaysValidForSubmission": false
       }
     ]

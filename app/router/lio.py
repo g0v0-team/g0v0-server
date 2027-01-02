@@ -17,7 +17,7 @@ from app.helpers import camel_to_snake, utcnow
 from app.log import log
 from app.models.error import ErrorType, FieldMissingError, RequestError
 from app.models.events.score import ReplayUploadedEvent
-from app.models.playlist import PlaylistItem, WinCondition
+from app.models.playlist import PlaylistItem, WinCondition, validate_playlist_score_versions
 from app.models.room import MatchType, QueueMode, RoomCategory, RoomSource, RoomStatus
 from app.models.score import RULESETS_VERSION_HASH, GameMode, VersionEntry
 from app.plugins import hub
@@ -171,7 +171,18 @@ def _validate_playlist_items(items: list[dict[str, Any]]) -> None:
             )
 
         win_condition = item.get("win_condition", WinCondition.SCORE)
+        # Accept the same numeric string values as PlaylistItem, but validate
+        # the effective enum before any item is written.
+        if win_condition is not None:
+            try:
+                win_condition = WinCondition(int(win_condition) if isinstance(win_condition, str) else win_condition)
+            except (TypeError, ValueError) as exc:
+                raise RequestError(
+                    ErrorType.PLAYLIST_WIN_CONDITION_INVALID,
+                    {"error": f"Playlist item at index {idx} has invalid win_condition"},
+                ) from exc
         freestyle = item.get("freestyle", True)
+        validate_playlist_score_versions(item.get("required_mods", []), item.get("allowed_mods", []), win_condition)
         if freestyle and win_condition not in {WinCondition.SCORE, WinCondition.ACCURACY}:
             raise RequestError(
                 ErrorType.PLAYLIST_WIN_CONDITION_INVALID,

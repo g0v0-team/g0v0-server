@@ -1,7 +1,9 @@
 from datetime import datetime
 from enum import IntEnum
 
+from app.models.error import ErrorType, RequestError
 from app.models.mods import APIMod
+from app.models.score import ScoreVersion
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +15,22 @@ class WinCondition(IntEnum):
     ACCURACY = 1
     COMBO = 2
     PP = 3
+
+
+def validate_playlist_score_versions(
+    required_mods: list[APIMod], allowed_mods: list[APIMod], win_condition: WinCondition | None
+) -> None:
+    """Prevent an optional conversion mod from changing a score-based item's scoring scale."""
+
+    if win_condition not in {None, WinCondition.SCORE}:
+        return
+    required_versions = {mod["acronym"] for mod in required_mods if mod["acronym"] in ScoreVersion}
+    allowed_versions = {mod["acronym"] for mod in allowed_mods if mod["acronym"] in ScoreVersion}
+    if len(required_versions) > 1 or allowed_versions - required_versions:
+        raise RequestError(
+            ErrorType.PLAYLIST_SCORE_VERSION_MISMATCH,
+            {"error": "Score version mods must be required, not optional, for score-based playlists"},
+        )
 
 
 class PlaylistItem(BaseModel):

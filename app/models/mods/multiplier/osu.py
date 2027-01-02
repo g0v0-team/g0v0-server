@@ -1,4 +1,5 @@
 from dataclasses import replace
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from app.config import settings
@@ -405,21 +406,24 @@ class OsuScoreVersionMultiplier(ModMultiplierCalculator):
             "RX": 0,
             "AP": 0,
         }
-        multiplier = 1.0
+        multiplier = Fraction(1)
         for mod in self.context.mods:
             acronym = mod["acronym"]
             if acronym in multipliers:
-                multiplier *= multipliers[acronym]
+                factor = multipliers[acronym]
             elif acronym in {"DT", "NC", "HT", "DC"}:
-                multiplier *= self._rate_multiplier(_ModWrapper(mod, 0).speed_change)
+                factor = self._rate_multiplier(_ModWrapper(mod, 0).speed_change)
             elif acronym in {"WU", "WD"}:
                 ramp = _ModWrapper(mod, 0)
                 low, high = sorted((ramp.initial_rate, ramp.final_rate))
-                multiplier *= round(0.8 * self._rate_multiplier(low) + 0.2 * self._rate_multiplier(high), 4)
+                factor = round(0.8 * self._rate_multiplier(low) + 0.2 * self._rate_multiplier(high), 4)
             else:
                 # The client evaluates other mods individually, without standard combination overrides.
-                multiplier *= OsuModMultiplierCalculatorV2(replace(self.context, mods=[mod])).calculate()
-        return round(multiplier, 4)
+                factor = OsuModMultiplierCalculatorV2(replace(self.context, mods=[mod])).calculate()
+            # Multiply the decimal factor values exactly; rounding to four places
+            # at the end uses ties-to-even and is independent of payload order.
+            multiplier *= Fraction(str(factor))
+        return float(round(multiplier, 4))
 
 
 OsuModMultiplierCalculator = (

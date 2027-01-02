@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from functools import partialmethod
+from itertools import permutations
 import json
 import sqlite3
 from unittest import IsolatedAsyncioTestCase
@@ -17,6 +18,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.beatmap import BeatmapRankStatus
     from app.models.error import RequestError
     from app.models.mods import (
+        APIMod,
         get_available_mods,
         get_mod_multiplier_calculator,
         init_mods,
@@ -299,3 +301,18 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
                     storage.delete_file.assert_awaited_once_with(score.replay_filename)
                 else:
                     storage.delete_file.assert_not_awaited()
+
+    async def test_custom_rate_version_multiplier_is_independent_of_mod_order(self):
+        mods: list[APIMod] = [
+            {"acronym": "SV2"},
+            {"acronym": "HD"},
+            {"acronym": "HR"},
+            {"acronym": "DT", "settings": {"speed_change": 1.0625}},
+        ]
+        for ordering in permutations(mods):
+            with self.subTest(order=[mod["acronym"] for mod in ordering]):
+                info = submission([], 1000000, 1195150)
+                info = SoloScoreSubmissionInfo.model_validate({**info.model_dump(), "mods": list(ordering)})
+                score = await self.submit(info)
+                assert get_mod_multiplier_calculator(score, self.beatmap).calculate() == 1.1952
+                assert score.total_score == 1195200
