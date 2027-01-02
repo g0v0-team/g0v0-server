@@ -93,7 +93,7 @@ class ChatChannelModel(DatabaseModel[ChatChannelDict]):
         if channel.type == ChannelType.PM and users and len(users) == 2:
             target_user_id = next(u for u in users if u != user.id)
             target_name = await session.exec(select(User.username).where(User.id == target_user_id))
-            return target_name.one()
+            return target_name.one_or_none() or channel.channel_name
         return channel.channel_name
 
     @included

@@ -411,6 +411,7 @@ async def create_new_pm(
         channel, user=current_user, server=server, includes=["recent_messages.sender"]
     )
     msg = ChatMessage(
+        message_id=await redis_message_system.allocate_message_id(channel.channel_id),
         channel_id=channel.channel_id,
         content=req.message,
         sender_id=user_id,

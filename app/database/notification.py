@@ -68,11 +68,12 @@ async def insert_notification(session: AsyncSession, detail: NotificationDetail)
         details=detail.model_dump(),
         created_at=utcnow(),
     )
+    # A commit expires ORM objects referenced by channel and team details.
+    receivers = await detail.get_receivers(session)
     session.add(notification)
-    await session.commit()
-    await session.refresh(notification)
+    await session.flush()
     id_ = notification.id
-    for receiver in await detail.get_receivers(session):
+    for receiver in receivers:
         user_notification = UserNotification(
             notification_id=id_,
             user_id=receiver,

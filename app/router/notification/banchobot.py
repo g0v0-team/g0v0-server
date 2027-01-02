@@ -25,6 +25,7 @@ from app.database.statistics import UserStatistics, get_rank
 from app.database.user import User
 from app.models.mods import mod_to_save
 from app.models.score import GameMode
+from app.service.redis_message_system import redis_message_system
 
 from .server import server
 
@@ -162,6 +163,7 @@ class Bot:
             return
 
         msg = ChatMessage(
+            message_id=await redis_message_system.allocate_message_id(channel_id),
             channel_id=channel_id,
             content=content,
             sender_id=self.bot_user_id,
@@ -266,7 +268,10 @@ async def _help(user: User, args: list[str], _session: AsyncSession, channel: Ch
 @bot.command("roll")
 def _roll(user: User, args: list[str], _session: AsyncSession, channel: ChatChannel) -> str:
     """Roll a random number between 1 and the specified max (default 100)."""
-    r = random.randint(1, int(args[0])) if len(args) > 0 and args[0].isdigit() else random.randint(1, 100)
+    maximum = int(args[0]) if args and args[0].isdecimal() else 100
+    if maximum == 0:
+        return "Usage: !roll [positive maximum]"
+    r = random.randint(1, maximum)
     return f"{user.username} rolls {r} point(s)"
 
 
@@ -297,7 +302,7 @@ async def _stats(user: User, args: list[str], session: AsyncSession, channel: Ch
         )
     ).first()
     if not statistics:
-        return f"User '{args[0]}' has no statistics."
+        return f"User '{target_user.username}' has no statistics."
 
     return f"""Stats for {target_user.username} ({gamemode.name.lower()}):
 Score: {statistics.total_score} (#{await get_rank(session, statistics)})

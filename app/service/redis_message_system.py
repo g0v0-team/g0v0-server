@@ -17,6 +17,8 @@ from app.dependencies.database import get_redis_message, with_db
 from app.helpers import bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
+MESSAGE_COUNTER = "global_message_id_counter"
+
 
 class RedisMessageSystem:
     """Redis messaging system.
@@ -27,6 +29,8 @@ class RedisMessageSystem:
 
     def __init__(self):
         self.redis: Any = get_redis_message()
+        self._counter_lock = asyncio.Lock()
+        self._counter_ready = False
         self._batch_timer: asyncio.Task | None = None
         self._running = False
         self.batch_interval = 5.0  # Batch storage every 5 seconds
@@ -53,7 +57,7 @@ class RedisMessageSystem:
             ChatMessage: Message response object.
         """
         # Generate message ID and timestamp
-        message_id = await self._generate_message_id(channel_id)
+        message_id = await self.allocate_message_id(channel_id)
         timestamp = datetime.now()
 
         # Ensure user ID exists
@@ -129,10 +133,7 @@ class RedisMessageSystem:
         except Exception as e:
             logger.error(f"Failed to get messages from Redis: {e}")
 
-        if since == 0 and until is None and len(messages) == limit:
-            return sorted(messages, key=lambda message: message["message_id"])
-
-        # SQL covers evicted history; Redis includes messages not yet persisted.
+        # Even a full Redis page may omit bot replies and initial PMs written directly to SQL.
         persisted = await self._get_from_database_only(channel_id, limit, since, until)
         by_id = {message["message_id"]: message for message in persisted}
         by_id.update({message["message_id"]: message for message in messages})
@@ -142,10 +143,11 @@ class RedisMessageSystem:
             ids.reverse()
         return [by_id[message_id] for message_id in ids]
 
-    async def _generate_message_id(self, channel_id: int) -> int:
-        """Generate unique message ID - ensure globally unique and strictly increasing."""
-        # Use global counter to ensure all channel message IDs are strictly increasing
-        message_id = await self.redis.incr("global_message_id_counter")
+    async def allocate_message_id(self, channel_id: int) -> int:
+        """Reserve a global ID for both queued messages and direct database writes."""
+        if not self._counter_ready:
+            await self._initialize_message_counter()
+        message_id = await self.redis.incr(MESSAGE_COUNTER)
 
         # Also update channel's last message ID for client state sync
         await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
@@ -342,39 +344,41 @@ class RedisMessageSystem:
         if not self._running:
             self._running = True
             self._batch_timer = asyncio.create_task(self._batch_persist_to_database())
-            # Initialize message ID counter at startup
-            bg_tasks.add_task(self._initialize_message_counter)
+            bg_tasks.add_task(self._cleanup_redis_keys)
+            bg_tasks.add_task(self._warm_message_counter)
             # Start periodic cleanup task
             bg_tasks.add_task(self._periodic_cleanup)
             logger.info("Redis message system started")
 
-    async def _initialize_message_counter(self):
-        """Initialize global message ID counter, ensure starting from max database ID."""
+    async def _warm_message_counter(self):
         try:
-            # Clean up potentially problematic keys
-            await self._cleanup_redis_keys()
+            await self._initialize_message_counter()
+        except Exception as e:
+            logger.error(f"Failed to initialize message counter: {e}")
+
+    async def _initialize_message_counter(self):
+        """Synchronize the counter once before issuing IDs, retrying on the next call after failure."""
+        from sqlmodel import func, select
+
+        async with self._counter_lock:
+            if self._counter_ready:
+                return
 
             async with with_db() as session:
-                from sqlmodel import func, select
-
-                # Get max message ID from database
                 result = await session.exec(select(func.max(ChatMessage.message_id)))
                 max_id = result.one() or 0
 
-                # Check counter value in Redis
-                current_counter = await self.redis.get("global_message_id_counter")
-                current_counter = int(current_counter) if current_counter else 0
+            # WATCH retries this callback if another worker increments the counter before EXEC.
+            async def raise_floor(pipe):
+                current = int(await pipe.get(MESSAGE_COUNTER) or 0)
+                if current >= max_id:
+                    await pipe.unwatch()
+                    return
+                pipe.multi()
+                pipe.set(MESSAGE_COUNTER, max_id)
 
-                # Set counter to the larger of the two
-                initial_counter = max(max_id, current_counter)
-                await self.redis.set("global_message_id_counter", initial_counter)
-
-                logger.info(f"Initialized global message ID counter to {initial_counter}")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize message counter: {e}")
-            # If initialization fails, set a safe starting value
-            await self.redis.setnx("global_message_id_counter", 1000000)
+            await self.redis.transaction(raise_floor, MESSAGE_COUNTER)
+            self._counter_ready = True
 
     async def _cleanup_redis_keys(self):
         """Clean up potentially problematic Redis keys."""
@@ -445,6 +449,7 @@ class RedisMessageSystem:
         """Stop the system."""
         if self._running:
             self._running = False
+            self._counter_ready = False
             if self._batch_timer:
                 self._batch_timer.cancel()
                 self._batch_timer = None

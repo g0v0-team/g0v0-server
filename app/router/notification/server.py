@@ -85,34 +85,20 @@ class ChatServer:
         """
         return [channel_id for channel_id, users in self.channels.items() if user_id in users]
 
-    async def disconnect(self, user: User, session: AsyncSession):
-        """Handle user disconnection and cleanup.
+    def disconnect(self, user_id: int, client: WebSocket):
+        """Remove a closed connection unless a newer socket has replaced it."""
+        if self.connect_client.get(user_id) is not client:
+            return
+        del self.connect_client[user_id]
+        for channel_id in self.get_user_joined_channel(user_id):
+            self._remove_from_channel(user_id, channel_id)
 
-        Args:
-            user: The disconnecting user.
-            session: Database session.
-        """
-        user_id = user.id
-        if user_id in self.connect_client:
-            del self.connect_client[user_id]
-
-        # Create a copy of channel ID list to avoid modifying dict during iteration
-        channel_ids_to_process = []
-        for channel_id, channel in self.channels.items():
-            if user_id in channel:
-                channel_ids_to_process.append(channel_id)
-
-        # Now safely process each channel
-        for channel_id in channel_ids_to_process:
-            # Check again if user is still in channel (prevent concurrent modification)
-            if channel_id in self.channels and user_id in self.channels[channel_id]:
-                self.channels[channel_id].remove(user_id)
-                # Use explicit query to avoid lazy loading
-                db_channel = (
-                    await session.exec(select(ChatChannel).where(ChatChannel.channel_id == channel_id))
-                ).first()
-                if db_channel:
-                    await self.leave_channel(user, db_channel)
+    def _remove_from_channel(self, user_id: int, channel_id: int):
+        hub.emit(LeaveChannelEvent(user_id=user_id, channel_id=channel_id))
+        if channel_id in self.channels and user_id in self.channels[channel_id]:
+            self.channels[channel_id].remove(user_id)
+        if channel_id in self.channels and not self.channels[channel_id]:
+            del self.channels[channel_id]
 
     @overload
     async def send_event(self, client: int, event: ChatEvent): ...
@@ -127,13 +113,17 @@ class ChatServer:
             client: WebSocket connection or user ID.
             event: Chat event to send.
         """
-        if isinstance(client, int):
-            client_ = self.connect_client.get(client)
-            if client_ is None:
+        socket = self.connect_client.get(client) if isinstance(client, int) else client
+        if socket is None:
+            return
+        if socket.client_state == socket.application_state == WebSocketState.CONNECTED:
+            try:
+                await socket.send_text(safe_json_dumps(event))
                 return
-            client = client_
-        if client.client_state == WebSocketState.CONNECTED:
-            await client.send_text(safe_json_dumps(event))
+            except WebSocketDisconnect:
+                pass
+        if isinstance(client, int):
+            self.disconnect(client, socket)
 
     async def broadcast(self, channel_id: int, event: ChatEvent):
         """Broadcast an event to all users in a channel.
@@ -304,13 +294,7 @@ class ChatServer:
         user_id = user.id
         channel_id = channel.channel_id
 
-        hub.emit(LeaveChannelEvent(user_id=user_id, channel_id=channel_id))
-
-        if channel_id in self.channels and user_id in self.channels[channel_id]:
-            self.channels[channel_id].remove(user_id)
-
-        if (c := self.channels.get(channel_id)) is not None and not c:
-            del self.channels[channel_id]
+        self._remove_from_channel(user_id, channel_id)
 
         channel_resp = await ChatChannelModel.transform(
             channel, user=user, server=server, includes=ChatChannel.LISTING_INCLUDES
@@ -462,23 +446,17 @@ server = ChatServer()
 chat_router = APIRouter(include_in_schema=False)
 
 
-async def _listen_stop(ws: WebSocket, user_id: int, factory: DBFactory):
+async def _listen_stop(ws: WebSocket, user_id: int):
     """Listen for WebSocket disconnect or stop events.
 
     Args:
         ws: The WebSocket connection.
         user_id: The connected user's ID.
-        factory: Database session factory.
     """
     try:
         while True:
             packets = await ws.receive_json()
             if packets.get("event") == "chat.end":
-                async for session in factory():
-                    user = await session.get(User, user_id)
-                    if user is None:
-                        break
-                    await server.disconnect(user, session)
                 await ws.close(code=1000)
                 break
     except WebSocketDisconnect as e:
@@ -490,6 +468,8 @@ async def _listen_stop(ws: WebSocket, user_id: int, factory: DBFactory):
             logger.exception(f"RuntimeError in client {user_id}: {e}")
     except Exception:
         logger.exception(f"Error in client {user_id}")
+    finally:
+        server.disconnect(user_id, ws)
 
 
 @chat_router.websocket("/notification-server")
@@ -566,4 +546,4 @@ async def chat_websocket(
         for room_channel in room_channels:
             await server.join_channel(user, room_channel)
 
-        await _listen_stop(websocket, user_id, factory)
+        await _listen_stop(websocket, user_id)
