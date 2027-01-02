@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from functools import partialmethod
 import sqlite3
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +16,20 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.score import GameMode
     from app.router.v2 import ranking
     from app.service.ranking_cache_service import RankingCacheService
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return self._rows
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def one(self):
+        return self._rows[0]
 
 
 class TestRankingRestrictions(IsolatedAsyncioTestCase):
@@ -34,12 +49,14 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
         raw.executescript("""
             CREATE TABLE lazer_users (id INTEGER, country_code TEXT);
             CREATE TABLE lazer_user_statistics (user_id INTEGER, mode TEXT, pp REAL,
-                                                ranked_score INTEGER, is_ranked BOOLEAN);
+                                                ranked_score INTEGER, is_ranked BOOLEAN,
+                                                total_score INTEGER DEFAULT 0);
             CREATE TABLE user_account_history (user_id INTEGER, type TEXT, permanent BOOLEAN,
                                                length INTEGER, timestamp TEXT, SECOND TEXT);
             CREATE TABLE best_scores (user_id INTEGER, score_id INTEGER, gamemode TEXT);
+            CREATE TABLE rank_history (user_id INTEGER, mode TEXT, rank INTEGER, date TEXT);
             INSERT INTO lazer_users VALUES (1,'US'), (2,'US'), (3,'US'), (4,'JP'), (5,'US'), (6,'US'), (7,'US');
-            INSERT INTO lazer_user_statistics VALUES
+            INSERT INTO lazer_user_statistics (user_id, mode, pp, ranked_score, is_ranked) VALUES
                 (1,'OSU',700,700,1), (2,'OSU',600,600,1), (3,'OSU',500,100,1),
                 (4,'OSU',400,200,1), (5,'OSU',300,300,1), (6,'OSU',200,400,0), (7,'OSU',0,500,1);
             INSERT INTO user_account_history VALUES
@@ -55,8 +72,12 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
     def execute(self, query):
         # Project only IDs to run real filters, sorting and pagination without loading ORM objects.
         if query.column_descriptions[0]["expr"] is UserStatistics:
-            query = query.with_only_columns(col(UserStatistics.user_id))
-        return self.conn.execute(query).scalars()
+            rows = self.conn.execute(query.with_only_columns(col(UserStatistics.user_id))).scalars().all()
+            return _Result([SimpleNamespace(user_id=uid) for uid in rows])
+        rows = self.conn.execute(query).all()
+        if len(query.column_descriptions) == 1:
+            return _Result([row[0] for row in rows])
+        return _Result(rows)
 
     async def test_live_and_refreshed_pages_agree(self):
         cases: list[tuple[ranking.SortType, str | None, list[int]]] = [
@@ -74,7 +95,9 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     patch.object(ranking, "get_redis", return_value=redis),
                     patch.object(ranking, "get_ranking_cache_service", return_value=cache),
                     patch.object(
-                        UserStatisticsModel, "transform", AsyncMock(side_effect=lambda uid, **_kw: {"user_id": uid})
+                        UserStatisticsModel,
+                        "transform",
+                        AsyncMock(side_effect=lambda stats, **_kw: {"user_id": stats.user_id}),
                     ),
                 ):
                     args = (self.db, BackgroundTasks(), GameMode.OSU, sort, None, country)

@@ -60,10 +60,7 @@ async def refresh_ranking_cache() -> None:
 
         redis = get_redis()
 
-        from app.dependencies.database import with_db
-
-        async with with_db() as session:
-            await schedule_ranking_refresh_task(session, redis)
+        await schedule_ranking_refresh_task(redis)
 
         logger.info("Ranking cache refresh completed successfully")
 
@@ -88,6 +85,7 @@ async def schedule_user_cache_preload_task() -> None:
 
         from app.dependencies.database import with_db
 
+        user_ids: list[int] = []
         async with with_db() as session:
             recent_time = utcnow() - timedelta(hours=24)
 
@@ -104,10 +102,14 @@ async def schedule_user_cache_preload_task() -> None:
 
             if active_user_ids:
                 user_ids = [row[0] for row in active_user_ids]
-                await cache_service.preload_user_cache(session, user_ids)
-                logger.info(f"Preloaded cache for {len(user_ids)} active users")
-            else:
-                logger.info("No active users found for cache preload")
+
+        # Close the lookup session before preloading: preloading opens its own
+        # sessions and must not keep this connection checked out.
+        if user_ids:
+            await cache_service.preload_user_cache(user_ids)
+            logger.info(f"Preloaded cache for {len(user_ids)} active users")
+        else:
+            logger.info("No active users found for cache preload")
 
         logger.info("User cache preload task completed successfully")
 
@@ -125,10 +127,11 @@ async def schedule_user_cache_warmup_task() -> None:
 
         redis = get_redis()
         cache_service = get_user_cache_service(redis)
-        async with with_db() as session:
-            from app.database.statistics import UserStatistics
-            from app.models.score import GameMode
+        from app.database.statistics import UserStatistics
+        from app.models.score import GameMode
 
+        top_users_by_mode: dict[GameMode, list[int]] = {}
+        async with with_db() as session:
             for mode in GameMode:
                 try:
                     top_users = (
@@ -144,15 +147,22 @@ async def schedule_user_cache_warmup_task() -> None:
                     ).all()
 
                     if top_users:
-                        user_ids = list(top_users)
-                        await cache_service.preload_user_cache(session, user_ids)
-                        logger.info(f"Warmed cache for top 100 users in {mode}")
-
-                        await asyncio.sleep(1)
+                        top_users_by_mode[mode] = list(top_users)
 
                 except Exception as e:
                     logger.error(f"Failed to warm cache for {mode}: {e}")
                     continue
+
+        # Close the lookup session before preloading: preloading opens its own
+        # sessions and must not keep this connection checked out.
+        for mode, user_ids in top_users_by_mode.items():
+            try:
+                await cache_service.preload_user_cache(user_ids)
+                logger.info(f"Warmed cache for top 100 users in {mode}")
+                await asyncio.sleep(1)
+            except Exception as e:
+                logger.error(f"Failed to warm cache for {mode}: {e}")
+                continue
 
         logger.info("User cache warmup task completed successfully")
 

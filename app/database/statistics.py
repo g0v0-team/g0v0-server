@@ -4,9 +4,10 @@ This module provides models for user performance statistics
 including PP, rank, play counts, and accuracy.
 """
 
+from collections.abc import Mapping
 from datetime import timedelta
 import math
-from typing import TYPE_CHECKING, ClassVar, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
 from app.helpers import utcnow
 from app.models.score import GameMode
@@ -100,7 +101,15 @@ class UserStatisticsModel(DatabaseModel[UserStatisticsDict]):
 
     @included
     @staticmethod
-    async def global_rank(session: AsyncSession, statistics: "UserStatistics") -> int | None:
+    async def global_rank(
+        session: AsyncSession,
+        statistics: "UserStatistics",
+        global_ranks: Mapping[int, int | None] | None = None,
+    ) -> int | None:
+        # Ranking pages pass precomputed ranks; the fallback runs a window
+        # query over the whole ruleset for a single user.
+        if global_ranks is not None:
+            return global_ranks.get(statistics.user_id)
         return await get_rank(session, statistics)
 
     @included
@@ -116,13 +125,21 @@ class UserStatisticsModel(DatabaseModel[UserStatisticsDict]):
 
     @ondemand
     @staticmethod
-    async def rank_change_since_30_days(session: AsyncSession, statistics: "UserStatistics") -> int:
+    async def rank_change_since_30_days(
+        session: AsyncSession,
+        statistics: "UserStatistics",
+        rank_changes: Mapping[int, int] | None = None,
+    ) -> int:
+        if rank_changes is not None:
+            return rank_changes.get(statistics.user_id, 0)
         global_rank = await get_rank(session, statistics)
+        since = (utcnow() - timedelta(days=30)).date()
         rank_best = (
             await session.exec(
                 select(func.max(RankHistory.rank)).where(
-                    RankHistory.date > utcnow() - timedelta(days=30),
+                    RankHistory.date > since,
                     RankHistory.user_id == statistics.user_id,
+                    RankHistory.mode == statistics.mode,
                 )
             )
         ).first()
@@ -133,8 +150,13 @@ class UserStatisticsModel(DatabaseModel[UserStatisticsDict]):
     @ondemand
     @staticmethod
     async def country_rank(
-        session: AsyncSession, statistics: "UserStatistics", user_country: str | None = None
+        session: AsyncSession,
+        statistics: "UserStatistics",
+        user_country: str | None = None,
+        country_ranks: Mapping[int, int | None] | None = None,
     ) -> int | None:
+        if country_ranks is not None:
+            return country_ranks.get(statistics.user_id)
         return await get_rank(session, statistics, user_country)
 
     @ondemand
@@ -187,6 +209,22 @@ def ranking_filter(mode: GameMode, country: str | None = None):
     return eligible
 
 
+def pp_rank_order() -> tuple[Any, ...]:
+    """Ordering used by every PP rank, both current and historical.
+
+    ``total_score`` is kept as the first tie-breaker because it is the key the
+    daily rank-history writer used before ranks were stabilised; using the same
+    ordering keeps existing ``RankHistory`` snapshots comparable during the
+    30-day delta window. ``user_id`` makes the order deterministic when both PP
+    and total score are equal.
+    """
+    return (
+        col(UserStatistics.pp).desc(),
+        col(UserStatistics.total_score).desc(),
+        col(UserStatistics.user_id).asc(),
+    )
+
+
 async def get_rank(session: AsyncSession, statistics: UserStatistics, country: str | None = None) -> int | None:
     """Get the global or country rank for a user's statistics.
 
@@ -200,35 +238,11 @@ async def get_rank(session: AsyncSession, statistics: UserStatistics, country: s
     """
     query = select(
         UserStatistics.user_id,
-        func.row_number().over(order_by=col(UserStatistics.pp).desc()).label("rank"),
+        func.row_number().over(order_by=pp_rank_order()).label("rank"),
     ).where(ranking_filter(statistics.mode, country))
 
     subq = query.subquery()
     result = await session.exec(select(subq.c.rank).where(subq.c.user_id == statistics.user_id))
 
     rank = result.first()
-    if rank is None:
-        return None
-
-    if country is None:
-        today = utcnow().date()
-        rank_history = (
-            await session.exec(
-                select(RankHistory).where(
-                    RankHistory.user_id == statistics.user_id,
-                    RankHistory.mode == statistics.mode,
-                    RankHistory.date == today,
-                )
-            )
-        ).first()
-        if rank_history is None:
-            rank_history = RankHistory(
-                user_id=statistics.user_id,
-                mode=statistics.mode,
-                date=today,
-                rank=rank,
-            )
-            session.add(rank_history)
-        else:
-            rank_history.rank = rank
     return rank
