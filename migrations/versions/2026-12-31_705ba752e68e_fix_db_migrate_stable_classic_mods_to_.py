@@ -14,7 +14,7 @@ from app.database.score import aggregate_user_pp, build_best_scores, rebuild_sco
 from app.models.mods import init_mods, init_ranked_mods
 from app.models.score import GameMode
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, delete, select
@@ -123,6 +123,8 @@ def _rebuild_affected_statistics(affected: dict[tuple[int, GameMode], set[int]],
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        raise RuntimeError("Online data checks are required to migrate stable CL scores")
     op.execute(
         """
         UPDATE scores
@@ -142,6 +144,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Restore the legacy stable format. Removed CL settings cannot be recovered."""
+    if context.is_offline_mode():
+        raise RuntimeError("Online data checks are required to restore stable CL scores")
     affected = _affected_maps()
     op.execute(
         """

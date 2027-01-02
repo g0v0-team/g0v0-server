@@ -415,7 +415,9 @@ class OsuScoreVersionMultiplier(ModMultiplierCalculator):
                 factor = self._rate_multiplier(_ModWrapper(mod, 0).speed_change)
             elif acronym in {"WU", "WD"}:
                 ramp = _ModWrapper(mod, 0)
-                low, high = sorted((ramp.initial_rate, ramp.final_rate))
+                initial = 1.0 if ramp.initial_rate is None else float(ramp.initial_rate)
+                final = 1.0 if ramp.final_rate is None else float(ramp.final_rate)
+                low, high = sorted((initial, final))
                 factor = round(0.8 * self._rate_multiplier(low) + 0.2 * self._rate_multiplier(high), 4)
             else:
                 # The client evaluates other mods individually, without standard combination overrides.

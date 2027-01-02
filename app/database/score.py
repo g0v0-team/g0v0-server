@@ -1570,17 +1570,30 @@ async def _process_score_events(score: "Score", session: AsyncSession, displaced
     )
 
 
-def rebuild_score_statistics(
+def build_total_score_best_scores(scores: Sequence[Score]) -> list[TotalScoreBestScore]:
+    best: dict[tuple[int, int, GameMode, tuple[str, ...]], TotalScoreBestScore] = {}
+    for score in scores:
+        beatmap = score.beatmap
+        if not score.passed or not score.processed or beatmap is None or not score.is_current(beatmap):
+            continue
+        if not (beatmap.beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard):
+            continue
+        key = (score.user_id, score.beatmap_id, score.gamemode, tuple(mod_to_save(score.mods)))
+        if score.beats(best.get(key)):
+            best[key] = score.to_total_best()
+    return list(best.values())
+
+
+def rebuild_ranked_score_statistics(
     statistics: UserStatistics, scores: Sequence[Score], *, include_versioned: bool = False
 ) -> None:
-    """Rebuild score aggregates from processed plays without changing play counts or PP."""
-    statistics.total_score = statistics.ranked_score = statistics.maximum_combo = 0
+    """Rebuild only ranked aggregates from current processed plays."""
+    statistics.ranked_score = statistics.maximum_combo = 0
     statistics.grade_ss = statistics.grade_ssh = statistics.grade_s = statistics.grade_sh = statistics.grade_a = 0
     best: dict[int, Score] = {}
     for score in scores:
         if not score.processed or (not include_versioned and score.score_version is not None):
             continue
-        statistics.total_score += score.get_profile_score()
         beatmap = score.beatmap
         if not score.passed or not score.is_current(beatmap):
             continue
@@ -1591,6 +1604,18 @@ def rebuild_score_statistics(
         if score.beats(previous):
             best[score.beatmap_id] = score
             statistics.replace_ranked_best(previous, score)
+
+
+def rebuild_score_statistics(
+    statistics: UserStatistics, scores: Sequence[Score], *, include_versioned: bool = False
+) -> None:
+    """Rebuild score aggregates from processed plays without changing play counts or PP."""
+    statistics.total_score = sum(
+        score.get_profile_score()
+        for score in scores
+        if score.processed and (include_versioned or score.score_version is None)
+    )
+    rebuild_ranked_score_statistics(statistics, scores, include_versioned=include_versioned)
     statistics.level_current = calculate_score_to_level(statistics.total_score)
 
 

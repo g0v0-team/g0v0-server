@@ -26,6 +26,7 @@ from app.database.best_scores import BestScore
 from app.database.score import (
     Score,
     build_best_scores,
+    build_total_score_best_scores,
     calculate_playtime,
     calculate_total_score,
     calculate_user_pp,
@@ -40,7 +41,6 @@ from app.models.mods import (
     APIMod,
     init_mods,
     init_ranked_mods,
-    mod_to_save,
     mods_can_get_pp,
 )
 from app.models.score import GameMode
@@ -873,20 +873,6 @@ async def recalc_score_pp(
 
     logger.warning(f"Failed to recalculate pp for score {score.id} after multiple attempts")
     return None
-
-
-def build_total_score_best_scores(scores: list[Score]) -> list[TotalScoreBestScore]:
-    best: dict[tuple[int, int, GameMode, tuple[str, ...]], TotalScoreBestScore] = {}
-    for score in scores:
-        beatmap = score.beatmap
-        if not score.passed or not score.processed or beatmap is None or not score.is_current(beatmap):
-            continue
-        if not (beatmap.beatmap_status.has_leaderboard() or settings.enable_all_beatmap_leaderboard):
-            continue
-        key = (score.user_id, score.beatmap_id, score.gamemode, tuple(mod_to_save(score.mods)))
-        if score.beats(best.get(key)):
-            best[key] = score.to_total_best()
-    return list(best.values())
 
 
 async def _recalculate_statistics(
