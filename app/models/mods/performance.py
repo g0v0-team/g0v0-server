@@ -147,11 +147,6 @@ RulesetRankedMods = dict[str, dict[str, Any]]
 RankedMods = dict[int, RulesetRankedMods]
 RANKED_MODS: RankedMods = {}
 
-# The SV1/SV2 metadata update leaves existing PP rules valid. Match both files
-# exactly so a later change to any other mod still requires a config review.
-_PRE_VERSION_CHECKSUMS = {"4bea48eb3445d2407612aaa2bafe7d08", "89f93761632205218ac165e10cd6e937"}
-_VERSION_CHECKSUMS = {"cf170e7aae0db47032d09a899182da5a", "c0a763c28928041e77f357f3510b4374"}
-
 
 class _LegacyModSettings(BaseModel):
     """Backward-compatible settings view for legacy env flags."""
@@ -196,9 +191,7 @@ def init_ranked_mods():
     if ranked_mods_file.exists():
         raw_ranked_mods = json.loads(ranked_mods_file.read_text(encoding="utf-8"))
         mods_file_checksum = raw_ranked_mods.pop("$mods_checksum", None)
-        current_checksum = _get_mods_file_checksum()
-        version_upgrade = mods_file_checksum in _PRE_VERSION_CHECKSUMS and current_checksum in _VERSION_CHECKSUMS
-        if mods_file_checksum is not None and mods_file_checksum != current_checksum and not version_upgrade:
+        if mods_file_checksum is not None and mods_file_checksum != (current_checksum := _get_mods_file_checksum()):
             raise RuntimeError(
                 f"Mods file has changed, please modify ranked_mods.json or delete it to regenerate\n"
                 f"Current mods checksum: {current_checksum}"

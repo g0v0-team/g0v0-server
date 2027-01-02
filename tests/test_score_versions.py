@@ -1,9 +1,6 @@
 from datetime import UTC, datetime
 from functools import partialmethod
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import ValidationError
@@ -175,19 +172,3 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
         assert stats.ranked_score == 950000
         assert stats.total_score == 3640000
         assert (stats.grade_s, stats.grade_sh, stats.grade_a, stats.grade_ss) == (1, 0, 0, 0)
-
-
-class TestRankedModUpgrade(TestCase):
-    def test_existing_pp_config_survives_score_version_update(self):
-        with TemporaryDirectory() as directory, patch.object(performance, "CONFIG_DIR", Path(directory)):
-            config = Path(directory) / "ranked_mods.json"
-            data = {"0": {"HD": {}}, "$mods_checksum": "4bea48eb3445d2407612aaa2bafe7d08"}
-            config.write_text(json.dumps(data), encoding="utf-8")
-            with patch.dict(performance.RANKED_MODS, clear=True):
-                performance.init_ranked_mods()
-                assert performance.RANKED_MODS == {0: {"HD": {}}}
-                with (
-                    patch.object(performance, "_get_mods_file_checksum", return_value="changed"),
-                    self.assertRaises(RuntimeError),  # noqa: PT027
-                ):
-                    performance.init_ranked_mods()
