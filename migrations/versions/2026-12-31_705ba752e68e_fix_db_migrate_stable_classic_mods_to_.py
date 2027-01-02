@@ -109,7 +109,9 @@ def _rebuild_affected_statistics(affected: dict[tuple[int, GameMode], set[int]],
                     col(BestScore.beatmap_id).in_(maps),
                 )
             )
-            session.add_all(build_best_scores(user_id, mode, [s for s in scores if s.beatmap_id in maps]))
+            session.add_all(
+                build_best_scores(user_id, mode, [s for s in scores if s.beatmap_id in maps], legacy=legacy)
+            )
             session.flush()
             statistics = session.get(UserStatistics, (user_id, mode))
             if statistics is None:

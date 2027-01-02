@@ -504,6 +504,8 @@ class Score(ScoreModel, table=True):
             A WHERE condition on scores.mods that requires all requested acronyms and,
             by default, excludes scores with any other acronyms.
         """
+        # The API uses NM as the explicit no-mod filter, not a stored acronym.
+        mods = [mod for mod in mods if mod != "NM"]
         if not mods:
             return true() if use_including_mode else func.json_length(cls.mods) == 0
         acronyms = func.json_extract(cls.mods, "$[*].acronym")
@@ -636,6 +638,8 @@ class Score(ScoreModel, table=True):
         self,
         session: AsyncSession,
         storage_service: StorageService,
+        *,
+        delete_replay: bool = True,
     ):
         data = self.to_score_data()
 
@@ -667,7 +671,8 @@ class Score(ScoreModel, table=True):
         if await self.awaitable_attrs.playlist_item_score:
             await session.delete(self.playlist_item_score)
 
-        await storage_service.delete_file(self.replay_filename)
+        if delete_replay:
+            await storage_service.delete_file(self.replay_filename)
         await session.delete(self)
 
         hub.emit(ScoreDeletedEvent(score=data))
@@ -1147,7 +1152,9 @@ async def get_user_best_pp_in_beatmap(
     ).first()
 
 
-def build_best_scores(user_id: int, gamemode: GameMode, scores: Sequence[Score]) -> list[BestScore]:
+def build_best_scores(
+    user_id: int, gamemode: GameMode, scores: Sequence[Score], *, legacy: bool = False
+) -> list[BestScore]:
     """Choose one eligible PP best per beatmap using the stored performance values."""
     best_per_map: dict[int, BestScore] = {}
     for score in scores:
@@ -1158,7 +1165,7 @@ def build_best_scores(user_id: int, gamemode: GameMode, scores: Sequence[Score])
             continue
         if not (beatmap.beatmap_status.has_pp() or settings.enable_all_beatmap_pp):
             continue
-        if not mods_can_get_pp(int(gamemode), score.mods):
+        if not mods_can_get_pp(int(gamemode), score.mods, legacy=legacy):
             continue
         best = best_per_map.get(score.beatmap_id)
         if best is None or score.pp > best.pp or (score.pp == best.pp and score.id < best.score_id):

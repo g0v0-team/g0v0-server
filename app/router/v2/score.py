@@ -1094,6 +1094,13 @@ async def submit_playlist_score(
     if not item:
         raise RequestError(ErrorType.PLAYLIST_ITEM_NOT_FOUND)
     submitted_mods = {mod["acronym"]: mod for mod in info.mods}
+    # Score-based playlist rankings compare raw totals. Version mods must be
+    # required for every player, not selected independently as optional mods.
+    if item.win_condition in {None, WinCondition.SCORE}:
+        required_version = ScoreVersion.from_mods([mod["acronym"] for mod in item.required_mods])
+        submitted_version = ScoreVersion.from_mods(list(submitted_mods))
+        if submitted_version != required_version:
+            raise RequestError(ErrorType.PLAYLIST_SCORE_VERSION_MISMATCH)
     for required_mod in item.required_mods:
         submitted_mod = submitted_mods.get(required_mod["acronym"])
         if submitted_mod is None:

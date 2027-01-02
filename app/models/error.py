@@ -160,6 +160,11 @@ class ErrorType(Enum):
         422,
         "Required mods are missing for this playlist item",
     )
+    PLAYLIST_SCORE_VERSION_MISMATCH = ErrorEntry(
+        "playlist_score_version_mismatch",
+        422,
+        "Score version does not match the playlist item's required scoring version",
+    )
     PLAYLIST_ITEM_EXPIRED = ErrorEntry("playlist_item_expired", 400, "Playlist item has expired")
     PLAYLIST_ITEM_ALREADY_PLAYED = ErrorEntry(
         "playlist_item_already_played", 400, "Playlist item has already been played"

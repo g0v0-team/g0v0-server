@@ -57,7 +57,7 @@ def init_mods():
 
 
 def get_available_mods(ruleset_id: int, required_mods: list[APIMod]) -> list[APIMod]:
-    """Return user-playable mods that are compatible with required mods."""
+    """Return compatible user-playable optional mods without changing the score version."""
 
     if ruleset_id not in API_MODS:
         return []
@@ -72,7 +72,7 @@ def get_available_mods(ruleset_id: int, required_mods: list[APIMod]) -> list[API
 
     available_mods = []
     for mod_acronym, mod_data in ruleset_mods.items():
-        if mod_acronym in required_mod_acronyms:
+        if mod_acronym in required_mod_acronyms or mod_acronym in {"SV1", "SV2"}:
             continue
 
         if mod_acronym in incompatible_mods:

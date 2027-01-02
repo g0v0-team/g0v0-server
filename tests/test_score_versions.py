@@ -1,20 +1,32 @@
 from datetime import UTC, datetime
 from functools import partialmethod
+import json
+import sqlite3
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import ValidationError
 from pydantic_settings import BaseSettings
+from sqlalchemy import create_engine
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
-    from app.database import Beatmap, Score, ScoreToken, User, UserStatistics
-    from app.database.score import calculate_total_score, process_score, rebuild_score_statistics
+    from app.database import Beatmap, Playlist, Score, ScoreToken, User, UserStatistics
+    from app.database.score import build_best_scores, calculate_total_score, process_score, rebuild_score_statistics
     from app.models.beatmap import BeatmapRankStatus
     from app.models.error import RequestError
-    from app.models.mods import get_mod_multiplier_calculator, init_mods, mods_can_get_pp, performance
+    from app.models.mods import (
+        get_available_mods,
+        get_mod_multiplier_calculator,
+        init_mods,
+        mods_can_get_pp,
+        performance,
+    )
+    from app.models.playlist import WinCondition
     from app.models.score import GameMode, HitResult, Rank, ScoreVersion, SoloScoreSubmissionInfo
     from app.models.scoring_mode import ScoringMode
+    from app.router.v2.score import submit_playlist_score
     from tools.recalculate import build_total_score_best_scores
 
 
@@ -172,3 +184,118 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
         assert stats.ranked_score == 950000
         assert stats.total_score == 3640000
         assert (stats.grade_s, stats.grade_sh, stats.grade_a, stats.grade_ss) == (1, 0, 0, 0)
+
+    def test_no_mod_filter_matches_empty_mods_on_each_board(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        with engine.connect() as connection:
+            raw = connection.connection.driver_connection
+            assert isinstance(raw, sqlite3.Connection)
+            raw.create_function("json_length", 1, lambda value: len(json.loads(value)))
+            raw.create_function(
+                "json_extract", 2, lambda value, _path: json.dumps([mod["acronym"] for mod in json.loads(value)])
+            )
+            raw.create_function(
+                "json_contains", 2, lambda value, requested: set(json.loads(requested)) <= set(json.loads(value))
+            )
+            connection.exec_driver_sql("CREATE TABLE scores (id INTEGER, mods TEXT)")
+            for score_id, mods in enumerate(([], ["HD"], ["SV1"], ["SV1", "HD"], ["SV2"]), 1):
+                connection.exec_driver_sql(
+                    "INSERT INTO scores VALUES (?, ?)", (score_id, json.dumps([{"acronym": mod} for mod in mods]))
+                )
+            for mods, including, version, expected in (
+                (None, False, None, [1, 2]),
+                (["NM"], False, None, [1]),
+                (["SV1", "NM"], False, None, [3]),
+                (["NM"], False, ScoreVersion.SV2, [5]),
+                (["SV1"], False, None, [3, 4]),
+                (["SV1", "NM"], True, None, [3, 4]),
+            ):
+                with self.subTest(mods=mods, version=version, including=including):
+                    scores = (
+                        connection.execute(
+                            select(Score.id)
+                            .where(Score.leaderboard_mods_query(mods, including, version))
+                            .order_by(col(Score.id))
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert list(scores) == expected
+
+    async def test_downgrade_rebuild_honours_legacy_ranked_mod_policy(self):
+        scores = []
+        for score_id, mods, pp in ((1, [], 100.0), (2, ["SV2", "CL"], 200.0)):
+            score = await self.submit(submission([], 300, 300))
+            score.id = score_id
+            score.mods = [{"acronym": mod} for mod in mods]
+            score.pp = pp
+            score.beatmap = self.beatmap
+            score.processed = True
+            scores.append(score)
+        with patch.dict(performance.RANKED_MODS, {0: {"SV2": {}, "CL": {}}}):
+            assert [best.score_id for best in build_best_scores(1, GameMode.OSU, scores)] == [1]
+            assert [best.score_id for best in build_best_scores(1, GameMode.OSU, scores, legacy=True)] == [2]
+        with patch.dict(performance.RANKED_MODS, {0: {"CL": {}}}):
+            assert [best.score_id for best in build_best_scores(1, GameMode.OSU, scores, legacy=True)] == [1]
+
+    def test_default_optional_mods_do_not_change_the_playlist_score_version(self):
+        for required in ([], ["SV1"], ["SV2"]):
+            with self.subTest(required=required):
+                mods = {mod["acronym"] for mod in get_available_mods(0, [{"acronym": acronym} for acronym in required])}
+                assert "SV1" not in mods
+                assert "SV2" not in mods
+                assert "HD" in mods
+
+    async def test_playlist_score_version_must_match_required_version_for_score_rankings(self):
+        user = AsyncMock()
+        user.is_restricted.return_value = False
+        session = AsyncMock(spec=AsyncSession)
+        session.exec.return_value = Mock()
+        for required, submitted, condition, accepted in (
+            ([], ["SV1"], None, False),
+            ([], ["SV2"], WinCondition.SCORE, False),
+            ([], ["HD"], WinCondition.SCORE, True),
+            (["SV1"], ["SV1", "HD"], WinCondition.SCORE, True),
+            (["SV2"], ["SV2"], WinCondition.SCORE, True),
+            (["SV1"], [], WinCondition.SCORE, False),
+            ([], ["SV1"], WinCondition.ACCURACY, True),
+        ):
+            with self.subTest(required=required, submitted=submitted, condition=condition):
+                session.exec.return_value.first.return_value = Playlist(
+                    id=1,
+                    room_id=1,
+                    beatmap_id=1,
+                    owner_id=1,
+                    ruleset_id=0,
+                    required_mods=[{"acronym": mod} for mod in required],
+                    win_condition=condition,
+                )
+                with patch("app.router.v2.score.submit_score", new_callable=AsyncMock) as submit:
+                    args = (Mock(), session, 1, 1, 42, submission(submitted, 300, 300), user, AsyncMock())
+                    if accepted:
+                        await submit_playlist_score(*args)
+                        submit.assert_awaited_once()
+                    else:
+                        with self.assertRaises(RequestError):  # noqa: PT027
+                            await submit_playlist_score(*args)
+                        submit.assert_not_awaited()
+
+    async def test_delete_can_defer_replay_removal_until_commit(self):
+        for delete_replay in (True, False):
+            with self.subTest(delete_replay=delete_replay):
+                score = await self.submit(submission([], 300, 300))
+                score.id = 1
+                score.beatmap = self.beatmap
+                score.processed = False
+                score.best_score = None
+                score.ranked_score = None
+                score.playlist_item_score = None
+                storage = AsyncMock()
+                session = AsyncMock(spec=AsyncSession)
+                await score.delete(session, storage, delete_replay=delete_replay)
+                session.delete.assert_awaited_once_with(score)
+                if delete_replay:
+                    storage.delete_file.assert_awaited_once_with(score.replay_filename)
+                else:
+                    storage.delete_file.assert_not_awaited()

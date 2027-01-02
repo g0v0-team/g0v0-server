@@ -248,11 +248,11 @@ def check_settings(mod: APIMod, ranked_mods: RulesetRankedMods) -> bool:
         return False
 
 
-def _mods_can_get_pp(ruleset_id: int, mods: list[APIMod], ranked_mods: RankedMods) -> bool:
+def _mods_can_get_pp(ruleset_id: int, mods: list[APIMod], ranked_mods: RankedMods, *, legacy: bool = False) -> bool:
     """Check if a mod list is PP-eligible under a given ranked-mod ruleset."""
 
     for mod in mods:
-        if mod["acronym"] in {"SV1", "SV2"}:
+        if not legacy and mod["acronym"] in {"SV1", "SV2"}:
             return False
         if app_settings.enable_rx and mod["acronym"] == "RX" and ruleset_id in {0, 1, 2}:
             continue
@@ -270,7 +270,7 @@ def mods_can_get_pp_vanilla(ruleset_id: int, mods: list[APIMod]) -> bool:
     return _mods_can_get_pp(ruleset_id, mods, DEFAULT_RANKED_MODS)
 
 
-def mods_can_get_pp(ruleset_id: int, mods: list[APIMod]) -> bool:
-    """Validate PP eligibility against loaded runtime ranked-mod rules."""
+def mods_can_get_pp(ruleset_id: int, mods: list[APIMod], *, legacy: bool = False) -> bool:
+    """Validate PP eligibility; the migration downgrade may use the old policy."""
 
-    return _mods_can_get_pp(ruleset_id, mods, RANKED_MODS)
+    return _mods_can_get_pp(ruleset_id, mods, RANKED_MODS, legacy=legacy)
