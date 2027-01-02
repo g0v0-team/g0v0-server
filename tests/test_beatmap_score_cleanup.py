@@ -111,6 +111,9 @@ class TestBeatmapScoreCleanup(IsolatedAsyncioTestCase):
             patch("app.service.beatmapset_update_service.with_db", fake_db),
             patch("app.service.beatmapset_update_service._lock_beatmap_for_score_cleanup", return_value=beatmap),
             patch("app.service.beatmapset_update_service.get_storage_service", return_value=storage),
+            patch(
+                "app.service.beatmapset_update_service._reconcile_status_change", new_callable=AsyncMock
+            ) as reconcile,
             patch("app.service.beatmapset_update_service.get_beatmapset_cache_service", return_value=cache),
             patch.object(settings, "enable_all_beatmap_pp", False),
             patch.object(settings, "old_score_processing_mode", OldScoreProcessingMode.STRICT),
@@ -126,14 +129,16 @@ class TestBeatmapScoreCleanup(IsolatedAsyncioTestCase):
             call.flush(),
             call.delete_a(session, storage, delete_replay=False),
             call.delete_b(session, storage, delete_replay=False),
+            call.flush(),
             call.commit(),
             call.delete_file("old-a.osr"),
             call.delete_file("old-b.osr"),
         ]
-        session.flush.assert_awaited_once_with()
+        assert session.flush.await_args_list == [call(), call()]
+        reconcile.assert_awaited_once()
         existing_scores[0].delete.assert_awaited_once_with(session, storage, delete_replay=False)
         existing_scores[1].delete.assert_awaited_once_with(session, storage, delete_replay=False)
         session.commit.assert_awaited_once_with()
         assert storage.delete_file.await_args_list == [call("old-a.osr"), call("old-b.osr")]
-        assert executed == ["flush", "delete_a", "delete_b", "commit", "old-a.osr", "old-b.osr"]
+        assert executed == ["flush", "delete_a", "delete_b", "flush", "commit", "old-a.osr", "old-b.osr"]
         cache.invalidate_beatmap_lookup_cache.assert_awaited_once_with(1)

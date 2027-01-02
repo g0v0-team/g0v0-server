@@ -116,15 +116,16 @@ async def refresh_pp_playlist_best_score(
     from .score import Score
 
     previous = await _locked_playlist_best(room_id, playlist_id, user_id, session)
-    if previous is None:
-        return
+    scope = (
+        Score.room_id == room_id,
+        Score.playlist_item_id == playlist_id,
+        Score.user_id == user_id,
+    )
     best = (
         await session.exec(
             select(Score)
             .where(
-                Score.room_id == room_id,
-                Score.playlist_item_id == playlist_id,
-                Score.user_id == user_id,
+                *scope,
                 col(Score.processed).is_(True),
                 col(Score.passed).is_(True) if not is_realtime else True,
             )
@@ -132,6 +133,36 @@ async def refresh_pp_playlist_best_score(
             .limit(1)
         )
     ).first()
+    if previous is None:
+        # Deleting the previous best can remove the attempt row while other
+        # submissions still exist. Recreate it from the surviving scores.
+        if best is None or not best.passed:
+            placeholder = (
+                await session.exec(
+                    select(Score)
+                    .where(*scope)
+                    .order_by(
+                        col(Score.passed).desc(), col(Score.processed).desc(), col(Score.pp).desc(), col(Score.id)
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if placeholder is not None and (best is None or placeholder.passed):
+                best = placeholder
+        if best is not None:
+            attempts = (await session.exec(select(func.count()).select_from(Score).where(*scope))).one()
+            session.add(
+                PlaylistBestScore(
+                    user_id=user_id,
+                    score_id=best.id,
+                    room_id=room_id,
+                    playlist_id=playlist_id,
+                    total_score=best.total_score if best.passed or is_realtime else 0,
+                    attempts=attempts,
+                )
+            )
+            await session.flush()
+        return
     if best is None or (previous.score.passed and not best.passed):
         # Keep the passing placeholder if its PP job has not completed yet.
         return

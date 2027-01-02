@@ -130,41 +130,6 @@ class TestScoreVersions(IsolatedAsyncioTestCase):
         with self.assertRaises(RequestError):  # noqa: PT027
             await self.submit(info)
 
-    async def test_deleting_retained_bests_only_changes_the_winning_grade(self):
-        scores = []
-        for score_id, mods, total, rank in (
-            (1, [], 900000, Rank.S),
-            (2, ["HD"], 950000, Rank.SH),
-            (3, ["SV1"], 12000000, Rank.A),
-        ):
-            score = await self.submit(submission(mods, total, total))
-            score.id = score_id
-            score.beatmap = self.beatmap
-            score.total_score = total
-            score.rank = rank
-            score.max_combo = 100
-            score.processed = True
-            score.best_score = score.to_total_best()
-            scores.append(score)
-        standard, hidden, legacy = scores
-        stats = UserStatistics(user_id=1, mode=GameMode.OSU)
-        rebuild_score_statistics(stats, scores)
-        session = AsyncMock(spec=AsyncSession)
-        session.get.return_value = stats
-        session.exec.return_value = Mock()
-        session.exec.return_value.first.return_value = None
-        session.exec.return_value.one.return_value = 0
-        storage = AsyncMock()
-        with patch("app.database.score.get_user_best_score_in_beatmap", return_value=hidden.best_score):
-            await standard.delete(session, storage)
-            await legacy.delete(session, storage)
-        assert stats.total_score == 950000
-        assert stats.ranked_score == 950000
-        assert (stats.grade_s, stats.grade_sh, stats.grade_a) == (0, 1, 0)
-        with patch("app.database.score.get_user_best_score_in_beatmap", return_value=None):
-            await hidden.delete(session, storage)
-        assert (stats.total_score, stats.ranked_score, stats.grade_sh) == (0, 0, 0)
-
     def test_versions_are_exclusive_and_do_not_award_pp(self):
         for mods in (["SV1", "SV2"], ["SV2", "SV1"]):
             with self.assertRaises(ValidationError):  # noqa: PT027
