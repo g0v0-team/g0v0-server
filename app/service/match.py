@@ -462,27 +462,39 @@ async def get_matches_listing(
     )
 
 
-async def _load_persisted_match_events(
+async def _load_beatmap_map(
     session: AsyncSession,
+    beatmap_ids: set[int],
+    current_user: User | None,
+) -> dict[int, BeatmapDict]:
+    """Batch-load and transform beatmaps (with beatmapset) for a set of IDs."""
+    if not beatmap_ids:
+        return {}
+    db_beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))).unique().all()
+    beatmaps_by_id: dict[int, BeatmapDict] = {}
+    for bm in db_beatmaps:
+        beatmaps_by_id[bm.id] = await BeatmapModel.transform(
+            bm,
+            session=session,
+            user=current_user,
+            includes=["beatmapset"],
+        )
+    return beatmaps_by_id
+
+
+async def _fetch_persisted_events_page(
+    session: AsyncSession,
+    room_id: int,
     *,
-    room: Room,
-    match_info: MatchInfo,
-    first_event_id: int,
-    latest_event_id: int,
     limit: int,
     after: int | None,
     before: int | None,
-    api_version: int,
-    current_user: User | None,
-) -> tuple[list[MatchEvent], set[int], int | None]:
-    """Load and transform persisted ``MultiplayerEvent`` rows for a room."""
-    visible_filter = (
-        col(MultiplayerEvent.room_id) == room.id,
+) -> list[MultiplayerEvent]:
+    """Query a paginated page of visible ``MultiplayerEvent`` rows in ascending ID order."""
+    query = select(MultiplayerEvent).where(
+        col(MultiplayerEvent.room_id) == room_id,
         ~col(MultiplayerEvent.event_type).in_(_TERMINAL_GAME_EVENTS),
     )
-
-    query = select(MultiplayerEvent).where(*visible_filter)
-    reverse_order = after is None
     if after is not None:
         query = query.where(col(MultiplayerEvent.id) > after)
     if before is not None:
@@ -490,199 +502,221 @@ async def _load_persisted_match_events(
     query = query.order_by(col(MultiplayerEvent.id).asc() if after is not None else col(MultiplayerEvent.id).desc())
 
     db_events = list((await session.exec(query.limit(limit))).all())
-    if reverse_order:
+    if after is None:
         db_events.reverse()
+    return db_events
 
-    # Resolve current_game_id across the entire match when the match is still active.
-    current_game_id: int | None = None
-    if match_info.end_time is None:
-        last_game_started = (
-            await session.exec(
-                select(MultiplayerEvent)
-                .where(
-                    MultiplayerEvent.room_id == room.id,
-                    MultiplayerEvent.event_type == "game_started",
-                )
-                .order_by(col(MultiplayerEvent.id).desc())
-                .limit(1)
+
+async def _resolve_persisted_current_game_id(
+    session: AsyncSession,
+    room_id: int,
+    match_info: MatchInfo,
+) -> int | None:
+    """Return the active game's playlist item ID for an ongoing match, if any."""
+    if match_info.end_time is not None:
+        return None
+    last_game_started = (
+        await session.exec(
+            select(MultiplayerEvent)
+            .where(
+                MultiplayerEvent.room_id == room_id,
+                MultiplayerEvent.event_type == "game_started",
             )
-        ).first()
-        if last_game_started is not None and last_game_started.playlist_item_id is not None:
-            terminal_after = (
-                await session.exec(
-                    select(MultiplayerEvent.id)
-                    .where(
-                        MultiplayerEvent.room_id == room.id,
-                        MultiplayerEvent.playlist_item_id == last_game_started.playlist_item_id,
-                        col(MultiplayerEvent.event_type).in_(_TERMINAL_GAME_EVENTS),
-                        col(MultiplayerEvent.id) > last_game_started.id,
-                    )
-                    .limit(1)
-                )
-            ).first()
-            if terminal_after is None:
-                current_game_id = last_game_started.playlist_item_id
+            .order_by(col(MultiplayerEvent.id).desc())
+            .limit(1)
+        )
+    ).first()
+    if last_game_started is None or last_game_started.playlist_item_id is None:
+        return None
 
-    playlist_ids = {
-        ev.playlist_item_id for ev in db_events if ev.playlist_item_id is not None and ev.event_type == "game_started"
-    }
+    terminal_after = (
+        await session.exec(
+            select(MultiplayerEvent.id)
+            .where(
+                MultiplayerEvent.room_id == room_id,
+                MultiplayerEvent.playlist_item_id == last_game_started.playlist_item_id,
+                col(MultiplayerEvent.event_type).in_(_TERMINAL_GAME_EVENTS),
+                col(MultiplayerEvent.id) > last_game_started.id,
+            )
+            .limit(1)
+        )
+    ).first()
+    return last_game_started.playlist_item_id if terminal_after is None else None
 
+
+async def _load_persisted_game_context(
+    session: AsyncSession,
+    room_id: int,
+    playlist_ids: set[int],
+    current_user: User | None,
+) -> tuple[
+    dict[int, Playlist],
+    dict[int, BeatmapDict],
+    dict[int, list[Score]],
+    dict[int, list[MultiplayerEvent]],
+]:
+    """Batch-load playlists, beatmaps, scores, and lifecycle events for game events."""
     playlists_by_id: dict[int, Playlist] = {}
-    beatmaps_by_id: dict[int, BeatmapDict] = {}
     scores_by_playlist: dict[int, list[Score]] = defaultdict(list)
     game_lifecycle_by_playlist: dict[int, list[MultiplayerEvent]] = defaultdict(list)
+    if not playlist_ids:
+        return playlists_by_id, {}, scores_by_playlist, game_lifecycle_by_playlist
 
-    if playlist_ids:
-        playlists = (
-            (
-                await session.exec(
-                    select(Playlist).where(
-                        Playlist.room_id == room.id,
-                        col(Playlist.id).in_(playlist_ids),
-                    )
-                )
-            )
-            .unique()
-            .all()
-        )
-        beatmap_ids: set[int] = set()
-        for pl in playlists:
-            playlists_by_id[pl.id] = pl
-            beatmap_ids.add(pl.beatmap_id)
-
-        lifecycle_events = (
+    playlists = (
+        (
             await session.exec(
-                select(MultiplayerEvent)
-                .where(
-                    MultiplayerEvent.room_id == room.id,
-                    col(MultiplayerEvent.playlist_item_id).in_(playlist_ids),
-                    col(MultiplayerEvent.event_type).in_(("game_started", *_TERMINAL_GAME_EVENTS)),
+                select(Playlist).where(
+                    Playlist.room_id == room_id,
+                    col(Playlist.id).in_(playlist_ids),
                 )
-                .order_by(col(MultiplayerEvent.id).asc())
-            )
-        ).all()
-        for le in lifecycle_events:
-            if le.playlist_item_id is not None:
-                game_lifecycle_by_playlist[le.playlist_item_id].append(le)
-
-        scores = (
-            await session.exec(
-                select(Score)
-                .options(selectinload(Score.beatmap))
-                .where(
-                    Score.room_id == room.id,
-                    col(Score.playlist_item_id).in_(playlist_ids),
-                )
-                .order_by(col(Score.id).asc())
-            )
-        ).all()
-        for sc in scores:
-            if sc.playlist_item_id is not None:
-                scores_by_playlist[sc.playlist_item_id].append(sc)
-                beatmap_ids.add(sc.beatmap_id)
-
-        if beatmap_ids:
-            db_beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))).unique().all()
-            for bm in db_beatmaps:
-                beatmaps_by_id[bm.id] = await BeatmapModel.transform(
-                    bm,
-                    session=session,
-                    user=current_user,
-                    includes=["beatmapset"],
-                )
-
-    match_name_text = room.name or f"Room {room.id}"
-    events_out: list[MatchEvent] = []
-    user_ids: set[int] = set()
-
-    for ev in db_events:
-        timestamp = _ensure_utc(ev.created_at, match_info.start_time)
-        if ev.user_id is not None:
-            user_ids.add(ev.user_id)
-
-        if ev.event_type == "game_started" and ev.playlist_item_id is not None:
-            pl_id = ev.playlist_item_id
-            playlist = playlists_by_id.get(pl_id)
-            round_scores = scores_by_playlist.get(pl_id, [])
-            for sc in round_scores:
-                user_ids.add(sc.user_id)
-
-            # Match this game_started event with its subsequent game_completed / game_aborted event.
-            end_time: datetime | None = None
-            for candidate in game_lifecycle_by_playlist.get(pl_id, []):
-                if candidate.id <= ev.id:
-                    continue
-                if candidate.event_type == "game_started":
-                    end_time = _ensure_utc(candidate.created_at, timestamp)
-                    break
-                if candidate.event_type in _TERMINAL_GAME_EVENTS:
-                    end_time = _ensure_utc(candidate.created_at, timestamp)
-                    break
-
-            if end_time is None and match_info.end_time is not None:
-                if round_scores:
-                    latest_score_end = max(_ensure_utc(s.ended_at, timestamp) for s in round_scores)
-                    end_time = max(timestamp, latest_score_end)
-                else:
-                    end_time = max(timestamp, match_info.end_time)
-
-            game = await _build_match_game(
-                session,
-                room=room,
-                game_id=pl_id,
-                playlist=playlist,
-                start_time=timestamp,
-                end_time=end_time,
-                event_detail=ev.event_detail if isinstance(ev.event_detail, dict) else None,
-                scores=round_scores,
-                beatmap_map=beatmaps_by_id,
-                api_version=api_version,
-                current_user=current_user,
-            )
-            events_out.append(
-                MatchEvent(
-                    id=ev.id,
-                    detail=MatchEventDetail(type=MatchEventType.OTHER, text=match_name_text),
-                    timestamp=timestamp,
-                    user_id=None,
-                    game=game,
-                )
-            )
-            continue
-
-        mapped_type = _EVENT_TYPE_MAP.get(ev.event_type)
-        if mapped_type is None:
-            continue
-
-        event_user_id = ev.user_id
-        if (
-            mapped_type
-            in {
-                MatchEventType.PLAYER_JOINED,
-                MatchEventType.PLAYER_LEFT,
-                MatchEventType.PLAYER_KICKED,
-                MatchEventType.HOST_CHANGED,
-            }
-            and event_user_id is None
-        ):
-            event_user_id = room.host_id
-            if event_user_id is not None:
-                user_ids.add(event_user_id)
-
-        events_out.append(
-            MatchEvent(
-                id=ev.id,
-                detail=MatchEventDetail(type=mapped_type),
-                timestamp=timestamp,
-                user_id=event_user_id,
             )
         )
+        .unique()
+        .all()
+    )
+    beatmap_ids: set[int] = set()
+    for pl in playlists:
+        playlists_by_id[pl.id] = pl
+        beatmap_ids.add(pl.beatmap_id)
 
-    _ = (first_event_id, latest_event_id)
-    return events_out, user_ids, current_game_id
+    lifecycle_events = (
+        await session.exec(
+            select(MultiplayerEvent)
+            .where(
+                MultiplayerEvent.room_id == room_id,
+                col(MultiplayerEvent.playlist_item_id).in_(playlist_ids),
+                col(MultiplayerEvent.event_type).in_(("game_started", *_TERMINAL_GAME_EVENTS)),
+            )
+            .order_by(col(MultiplayerEvent.id).asc())
+        )
+    ).all()
+    for le in lifecycle_events:
+        if le.playlist_item_id is not None:
+            game_lifecycle_by_playlist[le.playlist_item_id].append(le)
+
+    scores = (
+        await session.exec(
+            select(Score)
+            .options(selectinload(Score.beatmap))
+            .where(
+                Score.room_id == room_id,
+                col(Score.playlist_item_id).in_(playlist_ids),
+            )
+            .order_by(col(Score.id).asc())
+        )
+    ).all()
+    for sc in scores:
+        if sc.playlist_item_id is not None:
+            scores_by_playlist[sc.playlist_item_id].append(sc)
+            beatmap_ids.add(sc.beatmap_id)
+
+    beatmaps_by_id = await _load_beatmap_map(session, beatmap_ids, current_user)
+    return playlists_by_id, beatmaps_by_id, scores_by_playlist, game_lifecycle_by_playlist
 
 
-async def _load_synthesized_match_events(
+def _resolve_persisted_game_end_time(
+    ev: MultiplayerEvent,
+    timestamp: datetime,
+    match_info: MatchInfo,
+    lifecycle_events: list[MultiplayerEvent],
+    round_scores: list[Score],
+) -> datetime | None:
+    """Find the end timestamp for a persisted ``game_started`` event."""
+    for candidate in lifecycle_events:
+        if candidate.id <= ev.id:
+            continue
+        if candidate.event_type == "game_started" or candidate.event_type in _TERMINAL_GAME_EVENTS:
+            return _ensure_utc(candidate.created_at, timestamp)
+
+    if match_info.end_time is None:
+        return None
+    if round_scores:
+        latest_score_end = max(_ensure_utc(s.ended_at, timestamp) for s in round_scores)
+        return max(timestamp, latest_score_end)
+    return max(timestamp, match_info.end_time)
+
+
+_USER_REQUIRED_EVENT_TYPES = frozenset(
+    {
+        MatchEventType.PLAYER_JOINED,
+        MatchEventType.PLAYER_LEFT,
+        MatchEventType.PLAYER_KICKED,
+        MatchEventType.HOST_CHANGED,
+    }
+)
+
+
+async def _convert_persisted_event(
+    session: AsyncSession,
+    ev: MultiplayerEvent,
+    *,
+    room: Room,
+    match_info: MatchInfo,
+    match_name_text: str,
+    playlists_by_id: dict[int, Playlist],
+    beatmaps_by_id: dict[int, BeatmapDict],
+    scores_by_playlist: dict[int, list[Score]],
+    game_lifecycle_by_playlist: dict[int, list[MultiplayerEvent]],
+    api_version: int,
+    current_user: User | None,
+    user_ids: set[int],
+) -> MatchEvent | None:
+    """Convert a single persisted ``MultiplayerEvent`` into a ``MatchEvent``."""
+    timestamp = _ensure_utc(ev.created_at, match_info.start_time)
+    if ev.user_id is not None:
+        user_ids.add(ev.user_id)
+
+    if ev.event_type == "game_started" and ev.playlist_item_id is not None:
+        pl_id = ev.playlist_item_id
+        round_scores = scores_by_playlist.get(pl_id, [])
+        user_ids.update(sc.user_id for sc in round_scores)
+        end_time = _resolve_persisted_game_end_time(
+            ev,
+            timestamp,
+            match_info,
+            game_lifecycle_by_playlist.get(pl_id, []),
+            round_scores,
+        )
+        game = await _build_match_game(
+            session,
+            room=room,
+            game_id=pl_id,
+            playlist=playlists_by_id.get(pl_id),
+            start_time=timestamp,
+            end_time=end_time,
+            event_detail=ev.event_detail if isinstance(ev.event_detail, dict) else None,
+            scores=round_scores,
+            beatmap_map=beatmaps_by_id,
+            api_version=api_version,
+            current_user=current_user,
+        )
+        return MatchEvent(
+            id=ev.id,
+            detail=MatchEventDetail(type=MatchEventType.OTHER, text=match_name_text),
+            timestamp=timestamp,
+            user_id=None,
+            game=game,
+        )
+
+    mapped_type = _EVENT_TYPE_MAP.get(ev.event_type)
+    if mapped_type is None:
+        return None
+
+    event_user_id = ev.user_id
+    if mapped_type in _USER_REQUIRED_EVENT_TYPES and event_user_id is None:
+        event_user_id = room.host_id
+        if event_user_id is not None:
+            user_ids.add(event_user_id)
+
+    return MatchEvent(
+        id=ev.id,
+        detail=MatchEventDetail(type=mapped_type),
+        timestamp=timestamp,
+        user_id=event_user_id,
+    )
+
+
+async def _load_persisted_match_events(
     session: AsyncSession,
     *,
     room: Room,
@@ -692,39 +726,53 @@ async def _load_synthesized_match_events(
     before: int | None,
     api_version: int,
     current_user: User | None,
-) -> tuple[list[MatchEvent], set[int], int, int, int | None]:
-    """Synthesize a match event timeline for rooms without ``multiplayer_events`` rows.
+) -> tuple[list[MatchEvent], set[int], int | None]:
+    """Load and transform persisted ``MultiplayerEvent`` rows for a room."""
+    db_events = await _fetch_persisted_events_page(session, room.id, limit=limit, after=after, before=before)
+    current_game_id = await _resolve_persisted_current_game_id(session, room.id, match_info)
+    playlist_ids = {
+        ev.playlist_item_id for ev in db_events if ev.playlist_item_id is not None and ev.event_type == "game_started"
+    }
+    (
+        playlists_by_id,
+        beatmaps_by_id,
+        scores_by_playlist,
+        game_lifecycle_by_playlist,
+    ) = await _load_persisted_game_context(session, room.id, playlist_ids, current_user)
 
-    osu!stable rooms (``source == "Stable"``) and older ``/_lio`` rooms persist
-    room metadata, ``room_participated_users``, and ``room_playlists`` (sealing
-    each started round with ``played_at``) without writing ``multiplayer_events``.
-    """
-    playlists = list((await session.exec(select(Playlist).where(Playlist.room_id == room.id))).unique().all())
-    participations = list(
-        (
-            await session.exec(
-                select(RoomParticipatedUser)
-                .where(RoomParticipatedUser.room_id == room.id)
-                .order_by(col(RoomParticipatedUser.joined_at).asc(), col(RoomParticipatedUser.user_id).asc())
-            )
-        ).all()
-    )
-    all_room_scores = list(
-        (
-            await session.exec(
-                select(Score)
-                .options(selectinload(Score.beatmap))
-                .where(Score.room_id == room.id)
-                .order_by(col(Score.id).asc())
-            )
-        ).all()
-    )
+    match_name_text = room.name or f"Room {room.id}"
+    events_out: list[MatchEvent] = []
+    user_ids: set[int] = set()
 
-    scores_by_playlist: dict[int, list[Score]] = defaultdict(list)
-    for sc in all_room_scores:
-        if sc.playlist_item_id is not None:
-            scores_by_playlist[sc.playlist_item_id].append(sc)
+    for ev in db_events:
+        converted = await _convert_persisted_event(
+            session,
+            ev,
+            room=room,
+            match_info=match_info,
+            match_name_text=match_name_text,
+            playlists_by_id=playlists_by_id,
+            beatmaps_by_id=beatmaps_by_id,
+            scores_by_playlist=scores_by_playlist,
+            game_lifecycle_by_playlist=game_lifecycle_by_playlist,
+            api_version=api_version,
+            current_user=current_user,
+            user_ids=user_ids,
+        )
+        if converted is not None:
+            events_out.append(converted)
 
+    return events_out, user_ids, current_game_id
+
+
+def _build_synthetic_timeline(
+    room: Room,
+    match_info: MatchInfo,
+    playlists: list[Playlist],
+    participations: list[RoomParticipatedUser],
+    scores_by_playlist: dict[int, list[Score]],
+) -> tuple[list[tuple[int, _SyntheticEvent]], list[Playlist]]:
+    """Build and number a chronological synthetic event timeline for a room."""
     raw_events: list[_SyntheticEvent] = [
         _SyntheticEvent(
             timestamp=match_info.start_time,
@@ -798,8 +846,145 @@ async def _load_synthesized_match_events(
         )
 
     raw_events.sort(key=lambda item: (item.timestamp, item.priority, item.tie_key))
-    numbered_events = list(enumerate(raw_events, start=1))
+    return list(enumerate(raw_events, start=1)), played_playlists
 
+
+def _resolve_synthetic_game_end_time(
+    item: _SyntheticEvent,
+    pl: Playlist,
+    round_scores: list[Score],
+    match_info: MatchInfo,
+    current_game_id: int | None,
+) -> datetime | None:
+    """Resolve the end timestamp for a synthesized game event."""
+    if current_game_id == pl.id:
+        return None
+    if round_scores:
+        return max(item.timestamp, max(_ensure_utc(s.ended_at, item.timestamp) for s in round_scores))
+    if pl.updated_at is not None and _ensure_utc(pl.updated_at) > item.timestamp:
+        return _ensure_utc(pl.updated_at)
+    if item.next_game_start is not None:
+        return max(item.timestamp, item.next_game_start)
+    if match_info.end_time is not None:
+        return max(item.timestamp, match_info.end_time)
+    return item.timestamp if pl.expired else None
+
+
+def _slice_numbered_events(
+    numbered_events: list[tuple[int, _SyntheticEvent]],
+    *,
+    limit: int,
+    after: int | None,
+    before: int | None,
+) -> list[tuple[int, _SyntheticEvent]]:
+    """Filter and slice numbered synthetic events using ``after``/``before``/``limit``."""
+    filtered = [
+        (eid, item)
+        for eid, item in numbered_events
+        if (after is None or eid > after) and (before is None or eid < before)
+    ]
+    return filtered[:limit] if after is not None else filtered[-limit:]
+
+
+async def _convert_synthetic_event(
+    session: AsyncSession,
+    eid: int,
+    item: _SyntheticEvent,
+    *,
+    room: Room,
+    match_info: MatchInfo,
+    match_name_text: str,
+    current_game_id: int | None,
+    scores_by_playlist: dict[int, list[Score]],
+    beatmaps_by_id: dict[int, BeatmapDict],
+    api_version: int,
+    current_user: User | None,
+    user_ids: set[int],
+) -> MatchEvent:
+    """Convert a single synthetic event entry into a ``MatchEvent``."""
+    if item.user_id is not None:
+        user_ids.add(item.user_id)
+
+    if item.event_type != MatchEventType.OTHER or item.playlist is None:
+        return MatchEvent(
+            id=eid,
+            detail=MatchEventDetail(type=item.event_type),
+            timestamp=item.timestamp,
+            user_id=item.user_id,
+        )
+
+    pl = item.playlist
+    round_scores = scores_by_playlist.get(pl.id, [])
+    user_ids.update(sc.user_id for sc in round_scores)
+    end_time = _resolve_synthetic_game_end_time(item, pl, round_scores, match_info, current_game_id)
+    game = await _build_match_game(
+        session,
+        room=room,
+        game_id=pl.id,
+        playlist=pl,
+        start_time=item.timestamp,
+        end_time=end_time,
+        event_detail=None,
+        scores=round_scores,
+        beatmap_map=beatmaps_by_id,
+        api_version=api_version,
+        current_user=current_user,
+    )
+    return MatchEvent(
+        id=eid,
+        detail=MatchEventDetail(type=MatchEventType.OTHER, text=match_name_text),
+        timestamp=item.timestamp,
+        user_id=None,
+        game=game,
+    )
+
+
+async def _load_synthesized_match_events(
+    session: AsyncSession,
+    *,
+    room: Room,
+    match_info: MatchInfo,
+    limit: int,
+    after: int | None,
+    before: int | None,
+    api_version: int,
+    current_user: User | None,
+) -> tuple[list[MatchEvent], set[int], int, int, int | None]:
+    """Synthesize a match event timeline for rooms without ``multiplayer_events`` rows.
+
+    osu!stable rooms (``source == "Stable"``) and older ``/_lio`` rooms persist
+    room metadata, ``room_participated_users``, and ``room_playlists`` (sealing
+    each started round with ``played_at``) without writing ``multiplayer_events``.
+    """
+    playlists = list((await session.exec(select(Playlist).where(Playlist.room_id == room.id))).unique().all())
+    participations = list(
+        (
+            await session.exec(
+                select(RoomParticipatedUser)
+                .where(RoomParticipatedUser.room_id == room.id)
+                .order_by(col(RoomParticipatedUser.joined_at).asc(), col(RoomParticipatedUser.user_id).asc())
+            )
+        ).all()
+    )
+    all_room_scores = list(
+        (
+            await session.exec(
+                select(Score)
+                .options(selectinload(Score.beatmap))
+                .where(Score.room_id == room.id)
+                .order_by(col(Score.id).asc())
+            )
+        ).all()
+    )
+
+    scores_by_playlist: dict[int, list[Score]] = defaultdict(list)
+    for sc in all_room_scores:
+        if sc.playlist_item_id is not None:
+            scores_by_playlist[sc.playlist_item_id].append(sc)
+
+    numbered_events, played_playlists = _build_synthetic_timeline(
+        room, match_info, playlists, participations, scores_by_playlist
+    )
     first_event_id = numbered_events[0][0] if numbered_events else 0
     latest_event_id = numbered_events[-1][0] if numbered_events else 0
 
@@ -807,89 +992,35 @@ async def _load_synthesized_match_events(
     if match_info.end_time is None and room.status == RoomStatus.PLAYING and played_playlists:
         current_game_id = played_playlists[-1].id
 
-    filtered = [
-        (eid, item)
-        for eid, item in numbered_events
-        if (after is None or eid > after) and (before is None or eid < before)
-    ]
-    sliced = filtered[:limit] if after is not None else filtered[-limit:]
-
-    beatmap_ids: set[int] = set()
-    for _, item in sliced:
-        if item.playlist is not None:
-            beatmap_ids.add(item.playlist.beatmap_id)
-            for sc in scores_by_playlist.get(item.playlist.id, []):
-                beatmap_ids.add(sc.beatmap_id)
-
-    beatmaps_by_id: dict[int, BeatmapDict] = {}
-    if beatmap_ids:
-        db_beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)))).unique().all()
-        for bm in db_beatmaps:
-            beatmaps_by_id[bm.id] = await BeatmapModel.transform(
-                bm,
-                session=session,
-                user=current_user,
-                includes=["beatmapset"],
-            )
+    sliced = _slice_numbered_events(numbered_events, limit=limit, after=after, before=before)
+    beatmap_ids = {
+        bid
+        for _, item in sliced
+        if item.playlist is not None
+        for bid in (item.playlist.beatmap_id, *(sc.beatmap_id for sc in scores_by_playlist.get(item.playlist.id, [])))
+    }
+    beatmaps_by_id = await _load_beatmap_map(session, beatmap_ids, current_user)
 
     match_name_text = room.name or f"Room {room.id}"
     events_out: list[MatchEvent] = []
     user_ids: set[int] = set()
-
     for eid, item in sliced:
-        if item.user_id is not None:
-            user_ids.add(item.user_id)
-
-        if item.event_type == MatchEventType.OTHER and item.playlist is not None:
-            pl = item.playlist
-            round_scores = scores_by_playlist.get(pl.id, [])
-            for sc in round_scores:
-                user_ids.add(sc.user_id)
-
-            end_time: datetime | None = None
-            if current_game_id != pl.id:
-                if round_scores:
-                    end_time = max(item.timestamp, max(_ensure_utc(s.ended_at, item.timestamp) for s in round_scores))
-                elif pl.updated_at is not None and _ensure_utc(pl.updated_at) > item.timestamp:
-                    end_time = _ensure_utc(pl.updated_at)
-                elif item.next_game_start is not None:
-                    end_time = max(item.timestamp, item.next_game_start)
-                elif match_info.end_time is not None:
-                    end_time = max(item.timestamp, match_info.end_time)
-                elif pl.expired:
-                    end_time = item.timestamp
-
-            game = await _build_match_game(
+        events_out.append(
+            await _convert_synthetic_event(
                 session,
+                eid,
+                item,
                 room=room,
-                game_id=pl.id,
-                playlist=pl,
-                start_time=item.timestamp,
-                end_time=end_time,
-                event_detail=None,
-                scores=round_scores,
-                beatmap_map=beatmaps_by_id,
+                match_info=match_info,
+                match_name_text=match_name_text,
+                current_game_id=current_game_id,
+                scores_by_playlist=scores_by_playlist,
+                beatmaps_by_id=beatmaps_by_id,
                 api_version=api_version,
                 current_user=current_user,
+                user_ids=user_ids,
             )
-            events_out.append(
-                MatchEvent(
-                    id=eid,
-                    detail=MatchEventDetail(type=MatchEventType.OTHER, text=match_name_text),
-                    timestamp=item.timestamp,
-                    user_id=None,
-                    game=game,
-                )
-            )
-        else:
-            events_out.append(
-                MatchEvent(
-                    id=eid,
-                    detail=MatchEventDetail(type=item.event_type),
-                    timestamp=item.timestamp,
-                    user_id=item.user_id,
-                )
-            )
+        )
 
     return events_out, user_ids, first_event_id, latest_event_id, current_game_id
 
@@ -947,8 +1078,6 @@ async def get_match_detail(
             session,
             room=room,
             match_info=match_info,
-            first_event_id=first_event_id,
-            latest_event_id=latest_event_id,
             limit=clamped_limit,
             after=after,
             before=before,
