@@ -31,6 +31,7 @@ from .chat import (
     ChatChannelDict,
     ChatChannelModel,
     ChatMessage,
+    ChatMessageCounter,
     ChatMessageDict,
     ChatMessageModel,
 )
@@ -114,6 +115,7 @@ __all__ = [
     "ChatChannelDict",
     "ChatChannelModel",
     "ChatMessage",
+    "ChatMessageCounter",
     "ChatMessageDict",
     "ChatMessageModel",
     "CountResp",

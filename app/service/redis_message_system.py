@@ -11,18 +11,20 @@ import json
 from typing import Any
 
 from app.database import ChatMessageDict
-from app.database.chat import ChatMessage, ChatMessageModel, MessageType
+from app.database.chat import ChatMessage, ChatMessageCounter, ChatMessageModel, MessageType
 from app.database.user import User, UserModel
 from app.dependencies.database import get_redis_message, with_db
 from app.helpers import bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
+from sqlmodel import col, func, select
+
 MESSAGE_COUNTER = "global_message_id_counter"
-_INCREMENT_IF_PRESENT = """
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    return redis.call('INCR', KEYS[1])
-end
-return nil
+_SYNC_COUNTER = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local last_id = math.max(current, tonumber(ARGV[1])) + tonumber(ARGV[2])
+redis.call('SET', KEYS[1], last_id)
+return last_id
 """
 
 
@@ -35,8 +37,6 @@ class RedisMessageSystem:
 
     def __init__(self):
         self.redis: Any = get_redis_message()
-        self._counter_lock = asyncio.Lock()
-        self._counter_ready = False
         self._batch_timer: asyncio.Task | None = None
         self._running = False
         self.batch_interval = 5.0  # Batch storage every 5 seconds
@@ -151,11 +151,7 @@ class RedisMessageSystem:
 
     async def allocate_message_id(self, channel_id: int) -> int:
         """Reserve a global ID for both queued messages and direct database writes."""
-        if not self._counter_ready:
-            await self._initialize_message_counter()
-        # A bare INCR would silently restart at 1 if Redis lost the key.
-        while (message_id := await self.redis.eval(_INCREMENT_IF_PRESENT, 1, MESSAGE_COUNTER)) is None:
-            await self._initialize_message_counter()
+        message_id = await self._sync_message_counter(reserve=True)
 
         # Also update channel's last message ID for client state sync
         await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
@@ -249,8 +245,6 @@ class RedisMessageSystem:
         """Get messages from database only (fallback)."""
         try:
             async with with_db() as session:
-                from sqlmodel import col, select
-
                 query = select(ChatMessage).where(ChatMessage.channel_id == channel_id)
 
                 if since > 0:
@@ -360,33 +354,22 @@ class RedisMessageSystem:
 
     async def _warm_message_counter(self):
         try:
-            await self._initialize_message_counter()
+            await self._sync_message_counter(reserve=False)
         except Exception as e:
             logger.error(f"Failed to initialize message counter: {e}")
 
-    async def _initialize_message_counter(self):
-        """Synchronize the counter at startup and after Redis loses the key."""
-        from sqlmodel import func, select
-
-        async with self._counter_lock:
-            if self._counter_ready and await self.redis.exists(MESSAGE_COUNTER):
-                return
-
-            async with with_db() as session:
-                result = await session.exec(select(func.max(ChatMessage.message_id)))
-                max_id = result.one() or 0
-
-            # WATCH retries this callback if another worker increments the counter before EXEC.
-            async def raise_floor(pipe):
-                current = await pipe.get(MESSAGE_COUNTER)
-                if current is not None and int(current) >= max_id:
-                    await pipe.unwatch()
-                    return
-                pipe.multi()
-                pipe.set(MESSAGE_COUNTER, max_id)
-
-            await self.redis.transaction(raise_floor, MESSAGE_COUNTER)
-            self._counter_ready = True
+    async def _sync_message_counter(self, *, reserve: bool) -> int:
+        """Serialize workers on the shared row and commit reservations before publishing IDs."""
+        async with with_db() as session:
+            counter = (
+                await session.exec(select(ChatMessageCounter).where(ChatMessageCounter.id == 1).with_for_update())
+            ).one()
+            committed = (await session.exec(select(func.max(ChatMessage.message_id)))).one() or 0
+            floor = max(counter.last_id, committed)
+            last_id = await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, floor, int(reserve))
+            counter.last_id = last_id
+            await session.commit()
+            return last_id
 
     async def _cleanup_redis_keys(self):
         """Clean up potentially problematic Redis keys."""
@@ -457,7 +440,6 @@ class RedisMessageSystem:
         """Stop the system."""
         if self._running:
             self._running = False
-            self._counter_ready = False
             if self._batch_timer:
                 self._batch_timer.cancel()
                 self._batch_timer = None

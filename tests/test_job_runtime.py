@@ -275,6 +275,12 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         cache = RankingCacheService(redis)
         active = False
         overlap = False
+        regional_snapshots = []
+        refresh_country = cache.refresh_country_ranking_cache
+
+        async def check_snapshot(db, mode):
+            regional_snapshots.append(db.rollback.await_count)
+            await refresh_country(db, mode)
 
         async def execute(query):
             nonlocal active, overlap
@@ -290,8 +296,10 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         with (
             patch.object(settings, "ranking_cache_max_pages", 1),
             patch.object(settings, "top_score_cache_max_pages", 1),
+            patch.object(cache, "refresh_country_ranking_cache", side_effect=check_snapshot),
         ):
             await cache.refresh_all_rankings(session)
+        assert regional_snapshots == [1, 2, 3, 4, 5]
         keys = {call.args[0] for call in redis.set.await_args_list}
         for mode in (GameMode.OSU, GameMode.TAIKO, GameMode.FRUITS, GameMode.MANIA, GameMode.OSURX):
             for sort in ("performance", "score"):

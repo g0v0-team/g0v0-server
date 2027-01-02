@@ -590,6 +590,8 @@ class RankingCacheService:
 
         # Regional rankings
         for mode in game_modes:
+            # Each mode needs a fresh snapshot after the previous mode's reads.
+            await session.rollback()
             await self.refresh_country_ranking_cache(session, mode)
             await self.refresh_top_scores_cache(session, mode)
 

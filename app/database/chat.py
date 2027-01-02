@@ -291,6 +291,15 @@ class ChatMessage(ChatMessageModel, table=True):
     channel: Mapped["ChatChannel"] = Relationship()
 
 
+class ChatMessageCounter(SQLModel, table=True):
+    """Singleton row tracking the last reserved ID, including messages still in Redis."""
+
+    __tablename__: str = "chat_message_counter"
+
+    id: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    last_id: int
+
+
 class SilenceUser(UTCBaseModel, SQLModel, table=True):
     """Records user silences (mutes) in specific channels."""
 
