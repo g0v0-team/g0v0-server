@@ -8,6 +8,7 @@ from . import (  # noqa: F401
     beatmap,
     beatmapset,
     changelog,
+    match,
     me,
     misc,
     news,
