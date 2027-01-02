@@ -224,7 +224,8 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
             patch.object(Beatmap, "get_or_fetch", side_effect=fetch) as get_or_fetch,
             patch.object(BeatmapModel, "transform", side_effect=lambda bm, **_kw: bm.id),
         ):
-            result = await batch_get_beatmaps(db, [1, 2, 3, 2, 4], None, AsyncMock())
+            result = await batch_get_beatmaps(db, [1, 0, 2, 3, 2, 4], None, AsyncMock())
+            assert await batch_get_beatmaps(db, [0], None, AsyncMock()) == {"beatmaps": []}
         assert result == {"beatmaps": [1, 2, 4]}
         assert max_active == 1
         assert get_or_fetch.await_count == 3
@@ -248,11 +249,12 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
         fetcher.search_beatmapset.side_effect = HTTPStatusError("invalid", request=Mock(), response=Response(422))
         cache = AsyncMock()
         cache.get_search_from_cache.return_value = None
-        request = Mock(url=Mock(query="q=test"))
+        request = Mock(url=Mock(query="q=test&cursor[id]=42&cursor[approved_date]=1.5&cursor[pp]=2.5&cursor[key]=a"))
         query = SearchQueryModel.model_validate({"q": "test", "sort": "ranked_desc"})
         with self.assertRaises(RequestError) as error:  # noqa: PT027
             await search_beatmapset(query, request, BackgroundTasks(), None, fetcher, AsyncMock(), cache)
         assert error.exception.status_code == 422
+        assert fetcher.search_beatmapset.await_args.args[1] == {"id": 42, "approved_date": "1.5", "pp": 2.5, "key": "a"}
 
     async def test_replay_filename_and_missing_file(self):
         score = Mock(

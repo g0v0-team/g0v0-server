@@ -98,6 +98,8 @@ class RankingCacheService:
         country: str | None = None,
         page: int = 1,
         ttl: int | None = None,  # Allow None to use config default
+        *,
+        raise_on_error: bool = False,
     ) -> None:
         """Cache ranking data."""
         try:
@@ -108,6 +110,8 @@ class RankingCacheService:
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
             logger.debug(f"Cached ranking data for {cache_key}")
         except Exception as e:
+            if raise_on_error:
+                raise
             logger.error(f"Error caching ranking: {e}")
 
     async def get_cached_stats(
@@ -356,6 +360,7 @@ class RankingCacheService:
 
                     statistics_data = statistics_list.all()
                     if not statistics_data:
+                        await session.commit()
                         break  # No more data
 
                     # Convert to response format and ensure proper serialization
@@ -376,19 +381,22 @@ class RankingCacheService:
 
                         ranking_data.append(user_dict)
 
-                    # Cache this page's data
-                    await self.cache_ranking(ruleset, type, ranking_data, country, page)
+                    # Serialize user.team before commit expires the ORM objects.
+                    await self.cache_ranking(ruleset, type, ranking_data, country, page, raise_on_error=True)
+                    await session.commit()
 
                     # Add delay to avoid database overload
                     if page < max_pages:
                         await asyncio.sleep(0.1)
 
                 except Exception as e:
+                    await session.rollback()
                     logger.error(f"Error caching page {page} for {ruleset}:{type}: {e}")
 
             logger.debug(f"Completed ranking cache refresh for {ruleset}:{type}")
 
         except Exception as e:
+            await session.rollback()
             logger.error(f"Ranking cache refresh failed for {ruleset}:{type}: {e}")
         finally:
             self._refreshing = False

@@ -16,6 +16,7 @@ from app.helpers import as_utc, replace_asset_urls, safe_json_dumps, scan_keys, 
 from app.log import logger
 from app.models.score import GameMode
 
+from fastapi.encoders import jsonable_encoder
 from redis.asyncio import Redis
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -376,7 +377,8 @@ class UserCacheService:
             self._refreshing = False
 
     async def _build_user_profile(self, user: User) -> UserDict:
-        profile = await UserModel.transform(user, includes=User.USER_INCLUDES)
+        # Snapshot nested ORM objects such as Team before the caller commits.
+        profile = jsonable_encoder(await UserModel.transform(user, includes=User.USER_INCLUDES))
         if settings.enable_asset_proxy:
             try:
                 profile = await replace_asset_urls(profile)

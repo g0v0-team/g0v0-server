@@ -164,7 +164,9 @@ async def batch_get_beatmaps(
     if not beatmap_ids:
         beatmaps = (await db.exec(select(Beatmap).order_by(col(Beatmap.last_updated).desc()).limit(50))).all()
     else:
-        ids = list(dict.fromkeys(beatmap_ids))[:50]
+        ids = list(dict.fromkeys(bid for bid in beatmap_ids if bid != 0))[:50]
+        if not ids:
+            return {"beatmaps": []}
         query = select(Beatmap).where(col(Beatmap.id).in_(ids))
         beatmaps = (await db.exec(query)).all()
         missing = set(ids) - {beatmap.id for beatmap in beatmaps}

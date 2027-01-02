@@ -16,7 +16,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
     from app.config import settings
-    from app.database import Room, Team, TeamMember, User, UserStatistics
+    from app.database import FavouriteBeatmapset, Room, Team, TeamMember, User, UserModel, UserStatistics
     from app.database.room import RoomModel
     from app.database.statistics import get_rank
     from app.models.error import RequestError
@@ -74,6 +74,23 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
         assert session.commit.await_count == 2
         redis.setex.assert_awaited_once()
         assert redis.setex.await_args.args[0] == "user:20"
+
+    async def test_profile_keeps_team_fields_after_commit(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Team.metadata.tables["teams"].create(engine)
+        with Session(engine) as db:
+            team = Team(id=1, name="Full", short_name="F", leader_id=10)
+            db.add(team)
+            db.flush()
+            session = AsyncMock(spec=AsyncSession)
+            session.get.return_value = User(id=10)
+            session.commit.side_effect = db.commit
+            redis = AsyncMock()
+            service = UserCacheService(redis)
+            with patch.object(UserModel, "transform", return_value={"id": 10, "team": team}):
+                await service.preload_user_cache(session, [10])
+            assert json.loads(redis.setex.await_args.args[2])["team"]["name"] == "Full"
 
     async def test_missing_rank_history_uses_mysql_upsert(self):
         session = AsyncMock(spec=AsyncSession)
@@ -160,17 +177,36 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
             db.connection().exec_driver_sql(
                 "INSERT INTO favourite_beatmapset VALUES (10, 1, '2026-01-01'), (10, 2, '2026-01-01')"
             )
+            db.connection().exec_driver_sql(
+                "CREATE TABLE beatmap_playcounts (user_id INTEGER, beatmap_id INTEGER, playcount INTEGER)"
+            )
+            db.connection().exec_driver_sql(
+                "CREATE TABLE beatmap_tags (user_id INTEGER, beatmap_id INTEGER, tag_id INTEGER)"
+            )
+            db.connection().exec_driver_sql("INSERT INTO beatmap_playcounts VALUES (20, 2, 7)")
+            db.connection().exec_driver_sql("INSERT INTO beatmap_tags VALUES (20, 2, 3)")
             session = AsyncMock(spec=AsyncSession)
             session.get.return_value = User(id=10)
 
             def execute(query):
+                if query.column_descriptions[0]["expr"] is not FavouriteBeatmapset:
+                    return db.exec(query)
                 ids = db.exec(query.with_only_columns(query.selected_columns.beatmapset_id)).all()
                 return SimpleNamespace(all=lambda: [SimpleNamespace(beatmapset=bid) for bid in ids])
 
             session.exec.side_effect = execute
             cache = AsyncMock()
             cache.get_user_beatmapsets_from_cache.return_value = None
-            with patch("app.router.v2.user.BeatmapsetModel.transform", side_effect=lambda value, **_kw: value):
+
+            def transform(value, **kwargs):
+                assert "has_favourited" not in kwargs["includes"]
+                assert kwargs.get("user") is None
+                return {"id": value, "beatmaps": [{"id": value}]}
+
+            with (
+                patch.object(User, "is_restricted", return_value=False),
+                patch("app.router.v2.user.BeatmapsetModel.transform", side_effect=transform),
+            ):
                 for offset, expected in enumerate(([2], [1], [])):
                     result = await get_user_beatmapsets(
                         session,
@@ -182,4 +218,25 @@ class TestUserRuntime(IsolatedAsyncioTestCase):
                         1,
                         offset,
                     )
-                    assert result == expected
+                    assert [entry["id"] for entry in result] == expected
+                    assert all(entry["has_favourited"] for entry in result)
+
+                tasks = BackgroundTasks()
+                args = (session, tasks, cache, 10, BeatmapsetType.FAVOURITE)
+                result = await get_user_beatmapsets(*args, User(id=20))
+                assert not result[0]["has_favourited"]
+                assert result[0]["beatmaps"][0]["current_user_playcount"] == 7
+                assert result[0]["beatmaps"][0]["current_user_tag_ids"] == [3]
+                await tasks()
+                cached = cache.cache_user_beatmapsets.await_args.args[2]
+                assert "has_favourited" not in cached[0]
+                assert "current_user_playcount" not in cached[0]["beatmaps"][0]
+                cache.get_user_beatmapsets_from_cache.return_value = cached
+                owner = await get_user_beatmapsets(*args, User(id=10))
+                assert owner[0]["has_favourited"]
+                assert owner[0]["beatmaps"][0]["current_user_playcount"] == 0
+                cache.get_user_beatmapsets_from_cache.return_value = owner
+                anonymous = await get_user_beatmapsets(*args, None)
+                assert not anonymous[0]["has_favourited"]
+                assert anonymous[0]["beatmaps"][0]["current_user_playcount"] == 0
+                assert anonymous[0]["beatmaps"][0]["current_user_tag_ids"] == []

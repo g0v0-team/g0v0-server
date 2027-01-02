@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from functools import partialmethod
 import sqlite3
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import BackgroundTasks
 from pydantic_settings import BaseSettings
@@ -80,11 +80,35 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     args = (self.db, BackgroundTasks(), GameMode.OSU, sort, None, country)
                     live = await ranking.get_user_ranking(*args)
                     await cache.refresh_ranking_cache(self.db, GameMode.OSU, sort, country, max_pages=1)
+                    self.db.commit.assert_awaited_once()
+                    self.db.commit.reset_mock()
                     self.db.exec.reset_mock()
                     cached = await ranking.get_user_ranking(*args)
                     self.db.exec.assert_not_awaited()
                     assert cached == {"total": len(expected), "ranking": [{"user_id": uid} for uid in expected]}
                     assert live == cached
+
+    async def test_failed_ranking_page_rolls_back_before_next_page(self):
+        redis = AsyncMock()
+        cache = RankingCacheService(redis)
+        events = []
+
+        def write(key, _value, **_kwargs):
+            if key.endswith(":page:1"):
+                raise RuntimeError("cache write failed")
+            if key.endswith(":page:2"):
+                events.append("cached")
+
+        redis.set.side_effect = write
+        self.db.rollback.side_effect = lambda: events.append("rollback")
+        self.db.commit.side_effect = lambda: events.append("commit")
+        self.db.exec.side_effect = [Mock(one=lambda: 51), Mock(all=lambda: [3]), Mock(all=lambda: [4])]
+        with (
+            patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}),
+            patch("app.service.ranking_cache_service.asyncio.sleep"),
+        ):
+            await cache.refresh_ranking_cache(self.db, GameMode.OSU, "score", max_pages=2)
+        assert events == ["rollback", "cached", "commit"]
 
     async def test_country_rank_has_no_gaps(self):
         for uid, expected in ((1, None), (2, None), (3, 1), (5, 2)):

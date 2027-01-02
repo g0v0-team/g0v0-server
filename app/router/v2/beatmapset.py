@@ -63,6 +63,18 @@ class BeatmapsetRatingRequest(BaseModel):
     rating: Annotated[int | None, Field(ge=1, le=10)]
 
 
+def _parse_cursor_value(field: str, value: str) -> int | float | str:
+    try:
+        return int(value)
+    except ValueError:
+        if field in ("approved_date", "id"):
+            return value
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
 @router.get(
     "/beatmapsets/search",
     name="Search beatmapsets",
@@ -103,28 +115,9 @@ async def search_beatmapset(
     # Parse cursor[field] format parameters
     for k, v in params.items():
         match = re.match(r"cursor\[(\w+)\]", k)
-        if match:
+        if match and v:
             field_name = match.group(1)
-            field_value = v[0] if v else None
-            if field_value is not None:
-                # Convert to appropriate type
-                try:
-                    if field_name in ["approved_date", "id"]:
-                        cursor[field_name] = int(field_value)
-                    else:
-                        # Try to convert to numeric type
-                        try:
-                            # First try to convert to integer
-                            cursor[field_name] = int(field_value)
-                        except ValueError:
-                            try:
-                                # Then try to convert to float
-                                cursor[field_name] = float(field_value)
-                            except ValueError:
-                                # Finally keep as string
-                                cursor[field_name] = field_value
-                except ValueError:
-                    cursor[field_name] = field_value
+            cursor[field_name] = _parse_cursor_value(field_name, v[0])
 
     # These filters depend on the local user; forwarding them with the shared
     # upstream credentials would use the wrong account's data.
@@ -160,19 +153,24 @@ async def search_beatmapset(
         raise RequestError(ErrorType.INTERNAL, {"message": str(e)}) from e
 
 
-async def _apply_viewer_fields(db: Database, result: BeatmapsetDict, user_id: int | None) -> BeatmapsetDict:
-    """Recompute viewer-specific fields even for responses cached by older workers."""
-    beatmaps = result.get("beatmaps", [])
+async def apply_beatmapset_viewer_fields(
+    db: Database, results: list[BeatmapsetDict], user_id: int | None
+) -> list[BeatmapsetDict]:
+    """Overlay the viewer's data without mutating responses queued for caching."""
+    if not results:
+        return []
+    favourites: set[int] = set()
     playcounts: dict[int, int] = {}
     tags: dict[int, list[int]] = defaultdict(list)
-    result["has_favourited"] = False
     if user_id is not None:
-        favourite = exists().where(
-            col(FavouriteBeatmapset.user_id) == user_id,
-            col(FavouriteBeatmapset.beatmapset_id) == result["id"],
+        favourite_ids = await db.exec(
+            select(FavouriteBeatmapset.beatmapset_id).where(
+                FavouriteBeatmapset.user_id == user_id,
+                col(FavouriteBeatmapset.beatmapset_id).in_([result["id"] for result in results]),
+            )
         )
-        result["has_favourited"] = (await db.exec(select(favourite))).one()
-        ids = [bm["id"] for bm in beatmaps]
+        favourites = set(favourite_ids.all())
+        ids = [bm["id"] for result in results for bm in result.get("beatmaps", [])]
         if ids:
             counts = await db.exec(
                 select(BeatmapPlaycounts.beatmap_id, BeatmapPlaycounts.playcount).where(
@@ -187,10 +185,21 @@ async def _apply_viewer_fields(db: Database, result: BeatmapsetDict, user_id: in
             )
             for beatmap_id, tag_id in votes:
                 tags[beatmap_id].append(tag_id)
-    for bm in beatmaps:
-        bm["current_user_playcount"] = playcounts.get(bm["id"], 0)
-        bm["current_user_tag_ids"] = tags[bm["id"]]
-    return result
+    response = []
+    for result in results:
+        entry = result.copy()
+        entry["has_favourited"] = entry["id"] in favourites
+        if "beatmaps" in result:
+            entry["beatmaps"] = [bm.copy() for bm in result["beatmaps"]]
+            for bm in entry["beatmaps"]:
+                bm["current_user_playcount"] = playcounts.get(bm["id"], 0)
+                bm["current_user_tag_ids"] = tags[bm["id"]]
+        response.append(entry)
+    return response
+
+
+async def _apply_viewer_fields(db: Database, result: BeatmapsetDict, user_id: int | None) -> BeatmapsetDict:
+    return (await apply_beatmapset_viewer_fields(db, [result], user_id))[0]
 
 
 @router.get(

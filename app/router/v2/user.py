@@ -6,7 +6,7 @@ beatmapsets, scores, and other user-related data.
 
 from datetime import datetime, timedelta
 import sys
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from app.config import settings
 from app.const import BANCHOBOT_ID, NEW_SCORE_FORMAT_VER
@@ -35,6 +35,7 @@ from app.models.score import GameMode
 from app.models.user import BeatmapsetType
 from app.service.user_cache_service import get_user_cache_service
 
+from .beatmapset import apply_beatmapset_viewer_fields
 from .router import router
 
 from fastapi import BackgroundTasks, Path, Query, Request, Security
@@ -570,12 +571,21 @@ async def get_user_beatmapsets(
     """
     # Try to get from cache first
     cached_result = await cache_service.get_user_beatmapsets_from_cache(user_id, type.value, limit, offset)
+    viewer_id = current_user.id if current_user is not None else None
     if cached_result is not None:
+        if type == BeatmapsetType.FAVOURITE:
+            return await apply_beatmapset_viewer_fields(session, cached_result, viewer_id)
         return cached_result
 
     user = await session.get(User, user_id)
     if not user or user.id == BANCHOBOT_ID or not await visible_to_current_user(user, current_user, session):
         raise RequestError(ErrorType.USER_NOT_FOUND)
+
+    async def cache_beatmapsets(beatmapsets: list[Any]):
+        try:
+            await cache_service.cache_user_beatmapsets(user_id, type.value, beatmapsets, limit, offset)
+        except Exception as e:
+            log("Beatmapset").error(f"Error caching user beatmapsets for user {user_id}, type {type.value}: {e}")
 
     if type in {
         BeatmapsetType.GRAVEYARD,
@@ -598,12 +608,13 @@ async def get_user_beatmapsets(
                 .limit(limit)
             )
         ).all()
+        includes = [field for field in beatmapset_includes if field != "has_favourited"]
         resp = [
-            await BeatmapsetModel.transform(
-                favourite.beatmapset, session=session, user=user, includes=beatmapset_includes
-            )
+            await BeatmapsetModel.transform(favourite.beatmapset, session=session, includes=includes)
             for favourite in favourites
         ]
+        background_task.add_task(cache_beatmapsets, resp)
+        return await apply_beatmapset_viewer_fields(session, resp, viewer_id)
 
     elif type == BeatmapsetType.MOST_PLAYED:
         if offset == 0:
@@ -637,15 +648,7 @@ async def get_user_beatmapsets(
     else:
         raise RequestError(ErrorType.INVALID_BEATMAPSET_TYPE)
 
-    # Async cache result
-    async def cache_beatmapsets():
-        try:
-            await cache_service.cache_user_beatmapsets(user_id, type.value, resp, limit, offset)
-        except Exception as e:
-            log("Beatmapset").error(f"Error caching user beatmapsets for user {user_id}, type {type.value}: {e}")
-
-    background_task.add_task(cache_beatmapsets)
-
+    background_task.add_task(cache_beatmapsets, resp)
     return resp
 
 
