@@ -292,7 +292,7 @@ class ChatMessage(ChatMessageModel, table=True):
 
 
 class ChatMessageCounter(SQLModel, table=True):
-    """Singleton row tracking the last reserved ID, including messages still in Redis."""
+    """High-water mark for committed messages and legacy Redis reservations."""
 
     __tablename__: str = "chat_message_counter"
 

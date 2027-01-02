@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlmodel import col
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
-    from app.database import BestScore, UserStatistics
+    from app.database import BestScore, Team, UserStatistics
     from app.database.statistics import UserStatisticsModel, get_rank
     from app.models.score import GameMode
     from app.router.v2 import ranking
@@ -86,6 +86,28 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     self.db.exec.assert_not_awaited()
                     assert cached == {"total": len(expected), "ranking": [{"user_id": uid} for uid in expected]}
                     assert live == cached
+
+    async def test_country_and_team_cache_pages_respect_sort(self):
+        cache = RankingCacheService(mock_redis({}))
+        mode = GameMode.OSU
+        teams = [Team(id=i, name=str(i), short_name=str(i), leader_id=i) for i in (1, 2)]
+        stats = [
+            UserStatistics(user_id=1, mode=mode, pp=200, ranked_score=100),
+            UserStatistics(user_id=2, mode=mode, pp=100, ranked_score=200),
+        ]
+        session = AsyncMock()
+        rows = [[("JP", 1, 5, 100, 200), ("US", 1, 5, 200, 100)], teams, [stats[0]], [stats[1]]]
+        session.exec.side_effect = [Mock(all=Mock(return_value=row)) for row in rows * 2]
+        with patch.object(ranking, "get_ranking_cache_service", return_value=cache):
+            cases: list[tuple[ranking.SortType, list[int]]] = [("performance", [1, 2]), ("score", [2, 1])]
+            for sort, expected in cases * 2:
+                bg = BackgroundTasks()
+                countries = await ranking.get_country_ranking(session, bg, mode, sort, None)
+                team_page = await ranking.get_team_ranking(session, bg, sort, mode, None)
+                await bg()
+                assert [row.code for row in countries.ranking] == [{1: "JP", 2: "US"}[i] for i in expected]
+                assert [row.team_id for row in team_page.ranking] == expected
+        assert session.exec.await_count == 8
 
     async def test_nonempty_page_beyond_cached_total_rechecks_eligible_players(self):
         redis = mock_redis({})

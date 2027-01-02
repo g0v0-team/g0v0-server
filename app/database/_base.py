@@ -12,6 +12,7 @@ from functools import lru_cache, wraps
 import inspect
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tomllib
 from types import NoneType, get_original_bases
@@ -34,6 +35,7 @@ from app.log import log
 from app.models.model import UTCBaseModel
 from app.models.plugin import META_FILENAME
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_object_session
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -41,6 +43,14 @@ from sqlmodel.main import SQLModelMetaclass
 
 logger = log("Database")
 _dict_to_model: dict[type, type["DatabaseModel"]] = {}
+
+
+def is_duplicate_key(error: IntegrityError) -> bool:
+    """Recognize duplicate keys without hiding other integrity failures."""
+    cause = error.orig
+    if isinstance(cause, sqlite3.IntegrityError):
+        return cause.sqlite_errorcode in (sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE)
+    return bool(cause and cause.args and cause.args[0] == 1062)
 
 
 def _safe_evaluate_forwardref(type_: str | ForwardRef, module_name: str) -> Any:

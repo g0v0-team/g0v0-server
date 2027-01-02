@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic_settings import BaseSettings
-from sqlalchemy import create_engine, text
-from sqlmodel import Session, select
+from sqlalchemy import create_engine
+from sqlmodel import Session, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
     from app.database import ChatChannel, ChatChannelModel, ChatMessageModel, TeamRequest, User, UserModel
-    from app.database.chat import ChannelType, ChatMessageCounter
+    from app.database.chat import ChannelType, ChatMessage, ChatMessageCounter
     from app.database.notification import insert_notification
     from app.models.notification import TeamApplicationStore
     from app.router.notification.banchobot import bot
@@ -98,23 +98,27 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
     async def test_counter_recovers_unpersisted_reservations_across_workers(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
-        ChatMessageCounter.metadata.tables["chat_message_counter"].create(engine)
+        tables = SQLModel.metadata.tables
+        names = ("lazer_users", "chat_channels", "chat_messages", "chat_message_counter")
+        SQLModel.metadata.create_all(engine, tables=[tables[name] for name in names])
         with Session(engine) as db:
-            db.execute(text("CREATE TABLE chat_messages (message_id INTEGER PRIMARY KEY)"))
-            db.execute(text("INSERT INTO chat_messages VALUES (25)"))
+            db.add(ChatMessage(message_id=25, channel_id=5, sender_id=7, content="existing"))
             db.add(ChatMessageCounter(id=1, last_id=20))
             db.commit()
             session = AsyncMock()
             session.exec.side_effect = db.exec
+            session.add = db.add
+            session.flush.side_effect = db.flush
             session.commit.side_effect = db.commit
+            session.begin_nested = Mock(return_value=AsyncMock())
             first, second = RedisMessageSystem(), RedisMessageSystem()
             first.redis = second.redis = AsyncMock()
             current = 30
 
-            def sync(_script, _num_keys, key, floor, reserve):
+            def sync(_script, _num_keys, key, floor):
                 nonlocal current
                 assert key == MESSAGE_COUNTER
-                current = max(current, floor) + reserve
+                current = max(current, floor)
                 return current
 
             first.redis.eval.side_effect = sync
@@ -122,29 +126,37 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
                 with_db.return_value.__aenter__.return_value = session
                 await first._warm_message_counter()
                 assert current == 30
-                assert await first.allocate_message_id(5) == 31
+                assert await first.save_message(session, ChatMessage(channel_id=5, sender_id=7, content="first")) == 31
                 current = 0
-                assert await second.allocate_message_id(7) == 32
-                assert db.exec(select(ChatMessageCounter)).one().last_id == 32
-                db.execute(text("INSERT INTO chat_messages VALUES (40)"))
+                # Realtime uses an auto-generated ID immediately after the Python message.
+                other = ChatMessage(channel_id=5, sender_id=7, content="realtime")
+                db.add(other)
                 db.commit()
-                assert await first.allocate_message_id(5) == 41
+                assert other.message_id == 32
+                assert await second.save_message(session, ChatMessage(channel_id=7, sender_id=7, content="next")) == 33
+                assert db.exec(select(ChatMessageCounter)).one().last_id == 33
+                assert current == 33
+                assert db.exec(select(ChatMessage.content).order_by(col(ChatMessage.message_id))).all() == [
+                    "existing",
+                    "first",
+                    "realtime",
+                    "next",
+                ]
 
     async def test_counter_does_not_publish_an_uncommitted_id(self):
         system = RedisMessageSystem()
         system.redis = AsyncMock()
-        system.redis.eval.return_value = 31
-        session = AsyncMock()
-        counter = ChatMessageCounter(id=1, last_id=30)
+        system.redis.eval.return_value = 25
+        session = AsyncMock(spec=AsyncSession)
+        counter = ChatMessageCounter(id=1, last_id=25)
         session.exec.side_effect = [Mock(one=Mock(return_value=counter)), Mock(one=Mock(return_value=25))]
         session.commit.side_effect = ConnectionError("unavailable")
-        with patch("app.service.redis_message_system.with_db") as db:
-            db.return_value.__aenter__.return_value = session
-            results = await asyncio.gather(system.allocate_message_id(5), return_exceptions=True)
-            assert isinstance(results[0], ConnectionError)
+        msg = ChatMessage(channel_id=5, sender_id=7, content="test")
+        results = await asyncio.gather(system.save_message(session, msg), return_exceptions=True)
+        assert isinstance(results[0], ConnectionError)
         system.redis.set.assert_not_awaited()
 
-    async def test_bot_and_pm_share_counter_with_queued_messages(self):
+    async def test_bot_and_pm_share_storage_with_channel_messages(self):
         channel = ChatChannel(channel_id=5, channel_name="pm_7_9", type=ChannelType.PM, description="")
         session = AsyncMock(spec=AsyncSession)
         session.get.return_value = AsyncMock(is_restricted=AsyncMock(return_value=False))
@@ -152,7 +164,16 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
         user = User(id=7, username="sender")
         system = RedisMessageSystem()
         system.redis = AsyncMock()
-        system.redis.eval.side_effect = [1, 2, 3]
+        system.redis.eval.side_effect = lambda _script, _n, _key, floor: floor
+        system.redis.type.return_value = "none"
+        counter = ChatMessageCounter(id=1, last_id=0)
+        values = (counter, 0, counter, 1, counter, 2)
+        session.exec.side_effect = [Mock(one=Mock(return_value=value)) for value in values]
+
+        def flush():
+            session.add.call_args.args[0].message_id = session.add.call_count
+
+        session.flush.side_effect = flush
         with (
             patch("app.service.redis_message_system.with_db") as db,
             patch("app.router.notification.banchobot.redis_message_system", system),
@@ -163,14 +184,15 @@ class TestNotificationRuntime(IsolatedAsyncioTestCase):
             patch.object(ChatChannel, "get_pm_channel", return_value=channel),
             patch.object(ChatChannelModel, "transform", return_value={"channel_id": 5}),
             patch.object(ChatMessageModel, "transform", side_effect=lambda msg, **_kwargs: msg.model_dump()),
+            patch.object(UserModel, "transform", return_value={"id": 7}),
         ):
-            db.return_value.__aenter__.return_value.exec.side_effect = [
-                Mock(one=Mock(return_value=value)) for value in (ChatMessageCounter(id=1, last_id=0), 0) * 3
-            ]
-            assert await system.allocate_message_id(5) == 1
+            db.return_value.__aenter__.return_value = session
+            response = await system.send_message(5, user, "player")
+            assert response["message_id"] == 1
+            system.redis.lpush.assert_not_awaited()
             await bot.send_message(channel, "bot", session)
             await create_new_pm(session, PMReq(target_id=9, message="pm"), user, AsyncMock())
-            assert [call.args[0].message_id for call in session.add.call_args_list] == [2, 3]
+            assert [call.args[0].message_id for call in session.add.call_args_list] == [1, 2, 3]
 
     async def test_full_redis_page_includes_newer_database_reply(self):
         system = RedisMessageSystem()

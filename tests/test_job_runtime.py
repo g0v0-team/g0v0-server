@@ -14,6 +14,8 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.calculating import CalculateError
     from app.config import settings
     from app.database import Beatmap, BestScore, RankHistory, Score, ScoreProcessingJob, User, UserStatistics
+    from app.database.item_attempts_count import ItemAttemptsCount
+    from app.database.playlist_best_score import PlaylistBestScore
     from app.database.rank_history import RankTop
     from app.models.beatmap import BeatmapRankStatus
     from app.models.score import GameMode, Rank
@@ -42,7 +44,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         redis = mock_redis({})
         redis.lpop.side_effect = [["11", "invalid", "12"], []]
         session = AsyncMock()
-        score = Mock(user_id=10, gamemode=GameMode.OSU)
+        score = Mock(user_id=10, gamemode=GameMode.OSU, room_id=None)
         session.get.side_effect = lambda _model, score_id, **_kwargs: score if score_id == 12 else Mock()
         session.exec.return_value = Mock(first=Mock(return_value=None))
 
@@ -83,11 +85,23 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
         tables = SQLModel.metadata.tables
-        names = ("lazer_users", "lazer_user_statistics", "beatmapsets", "beatmaps", "failtime", "scores", "best_scores")
+        names = (
+            "lazer_users",
+            "lazer_user_statistics",
+            "beatmapsets",
+            "beatmaps",
+            "failtime",
+            "scores",
+            "best_scores",
+            "item_attempts_count",
+            "playlist_best_scores",
+        )
         SQLModel.metadata.create_all(engine, tables=[tables[name] for name in names])
         mode = GameMode.OSU
         now = datetime(2027, 1, 2, tzinfo=UTC)
         with Session(engine) as db:
+            db.connection().exec_driver_sql("CREATE TABLE rooms (id INTEGER PRIMARY KEY, category TEXT)")
+            db.connection().exec_driver_sql("INSERT INTO rooms VALUES (12, 'NORMAL')")
             db.add(User(id=10, username="example", email="test@example.org", pw_bcrypt="test"))
             db.add(UserStatistics(user_id=10, mode=mode, pp=99.5))
             db.add(
@@ -113,6 +127,8 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                 db.add(
                     Score(
                         id=sid,
+                        room_id=12 if sid == 1 else None,
+                        playlist_item_id=2 if sid == 1 else None,
                         user_id=10,
                         beatmap_id=5,
                         gamemode=mode,
@@ -138,6 +154,8 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                     )
                 )
             db.add(BestScore(user_id=10, score_id=1, beatmap_id=5, gamemode=mode, pp=99.5, acc=0.95))
+            db.add(PlaylistBestScore(user_id=10, score_id=1, room_id=12, playlist_id=2, attempts=1))
+            db.add(ItemAttemptsCount(user_id=10, room_id=12, pp=99.5, attempts=1))
             db.commit()
             session = AsyncMock()
             session.get.side_effect = db.get
@@ -182,6 +200,10 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                         "ranking:stats:osu:score:JP",
                         "country_ranking:stats:osu",
                         "team_ranking:osu:page:1",
+                        "country_ranking:osu:performance:page:1",
+                        "country_ranking:osu:score:page:1",
+                        "team_ranking:osu:performance:page:1",
+                        "team_ranking:osu:score:page:1",
                         "top_scores:osu:page:1",
                     ):
                         storage[key] = "stale"
@@ -192,6 +214,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
                     best = db.exec(select(BestScore)).one()
                     assert (best.score_id, best.pp) == (expected_id, expected_pp)
                     assert db.exec(select(UserStatistics)).one().pp == expected_pp
+                    assert db.exec(select(ItemAttemptsCount)).one().pp == pp
                     assert db.exec(select(Score).where(Score.id == 1)).one().pp == pp
 
     async def test_recalculation_requeues_batch_on_transaction_error(self):

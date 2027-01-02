@@ -1,7 +1,7 @@
 """Redis-based real-time messaging system.
 
-- Messages are immediately stored in Redis and returned in real-time
-- Periodic batch storage to database
+- Messages are committed to SQL before they are cached and published
+- Drain pending messages from older workers
 - Supports message state synchronization and failure recovery
 """
 
@@ -11,18 +11,21 @@ import json
 from typing import Any
 
 from app.database import ChatMessageDict
+from app.database._base import is_duplicate_key
 from app.database.chat import ChatMessage, ChatMessageCounter, ChatMessageModel, MessageType
 from app.database.user import User, UserModel
 from app.dependencies.database import get_redis_message, with_db
 from app.helpers import bg_tasks, safe_json_dumps, scan_keys
 from app.log import logger
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, func, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 MESSAGE_COUNTER = "global_message_id_counter"
 _SYNC_COUNTER = """
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local last_id = math.max(current, tonumber(ARGV[1])) + tonumber(ARGV[2])
+local last_id = math.max(current, tonumber(ARGV[1]))
 redis.call('SET', KEYS[1], last_id)
 return last_id
 """
@@ -50,7 +53,7 @@ class RedisMessageSystem:
         is_action: bool = False,
         user_uuid: str | None = None,
     ) -> "ChatMessageDict":
-        """Send message - store to Redis immediately and return.
+        """Commit the message and cache it for real-time delivery.
 
         Args:
             channel_id: Channel ID.
@@ -60,37 +63,42 @@ class RedisMessageSystem:
             user_uuid: User UUID.
 
         Returns:
-            ChatMessage: Message response object.
+            ChatMessageDict: Message response object.
         """
-        # Generate message ID and timestamp
-        message_id = await self.allocate_message_id(channel_id)
-        timestamp = datetime.now()
-
-        # Ensure user ID exists
-        if not user.id:
+        user_id = user.id
+        if not user_id:
             raise ValueError("User ID is required")
+
+        timestamp = datetime.now()
+        message_type = MessageType.ACTION if is_action else MessageType.PLAIN
+        async with with_db() as session:
+            user_resp = await UserModel.transform(user, session=session, includes=User.LIST_INCLUDES)
+            message = ChatMessage(
+                channel_id=channel_id,
+                sender_id=user_id,
+                content=content,
+                timestamp=timestamp,
+                type=message_type,
+                uuid=user_uuid or None,
+            )
+            message_id = await self.save_message(session, message)
 
         # Prepare message data
         message_data: "ChatMessageDict" = {
             "message_id": message_id,
             "channel_id": channel_id,
-            "sender_id": user.id,
+            "sender_id": user_id,
             "content": content,
             "timestamp": timestamp,
-            "type": MessageType.ACTION if is_action else MessageType.PLAIN,
+            "type": message_type,
             "uuid": user_uuid or "",
             "is_action": is_action,
         }
 
-        # Store to Redis immediately
         await self._store_to_redis(message_id, channel_id, message_data)
+        message_data["sender"] = user_resp
 
-        # Create response object
-        async with with_db() as session:
-            user_resp = await UserModel.transform(user, session=session, includes=User.LIST_INCLUDES)
-            message_data["sender"] = user_resp
-
-        logger.info(f"Message {message_id} sent to Redis cache for channel {channel_id}")
+        logger.info(f"Message {message_id} saved for channel {channel_id}")
         return message_data
 
     async def get_messages(
@@ -149,13 +157,35 @@ class RedisMessageSystem:
             ids.reverse()
         return [by_id[message_id] for message_id in ids]
 
-    async def allocate_message_id(self, channel_id: int) -> int:
-        """Reserve a global ID for both queued messages and direct database writes."""
-        message_id = await self._sync_message_counter(reserve=True)
+    async def save_message(self, session: AsyncSession, message: ChatMessage) -> int:
+        """Use the same AUTO_INCREMENT sequence as Realtime and commit before publishing."""
+        channel_id = message.channel_id
+        counter, committed = await self._get_counter(session)
+        if counter.last_id > committed:
+            # Legacy workers may have reserved IDs for messages still in the queue.
+            message.message_id = counter.last_id + 1
+            try:
+                async with session.begin_nested():
+                    session.add(message)
+                    await session.flush()
+            except IntegrityError as exc:
+                if not is_duplicate_key(exc):
+                    raise
+                # Realtime already inserted this ID and advanced AUTO_INCREMENT.
+                del message.message_id
 
-        # Also update channel's last message ID for client state sync
-        await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
-
+        if message.message_id is None:
+            session.add(message)
+            await session.flush()
+        message_id = message.message_id
+        counter.last_id = message_id
+        await session.commit()
+        # The message is durable. A cache failure must not make a caller retry the insert.
+        try:
+            await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, message_id)
+            await self.redis.set(f"channel:{channel_id}:last_msg_id", message_id)
+        except Exception as exc:
+            logger.warning(f"Failed to update Redis markers for message {message_id}: {exc}")
         return message_id
 
     async def _store_to_redis(self, message_id: int, channel_id: int, message_data: ChatMessageDict):
@@ -190,12 +220,8 @@ class RedisMessageSystem:
             # Keep channel message list size (max 1000)
             await self.redis.zremrangebyrank(channel_messages_key, 0, -1001)
 
-            await self.redis.lpush("pending_messages", f"{channel_id}:{message_id}")
-            logger.debug(f"Message {message_id} added to persistence queue")
-
         except Exception as e:
-            logger.error(f"Failed to store message to Redis: {e}")
-            raise
+            logger.warning(f"Failed to cache committed message {message_id}: {e}")
 
     async def _get_from_redis(
         self, channel_id: int, limit: int, since: int, until: int | None
@@ -262,7 +288,7 @@ class RedisMessageSystem:
             return []
 
     async def _batch_persist_to_database(self):
-        """Batch persist messages to database."""
+        """Drain messages queued by older workers during a rolling upgrade."""
         logger.info("Starting batch persistence to database")
 
         while self._running:
@@ -310,14 +336,8 @@ class RedisMessageSystem:
                         logger.error(f"Failed to decode message JSON for {channel_id}:{message_id}: {e}")
                         continue
 
-                    # Check if message already exists in database
-                    existing = await session.get(ChatMessage, int(message_id))
-                    if existing:
-                        continue
-
-                    # Create database message - using Redis generated positive ID
+                    existing = await session.get(ChatMessage, message_id)
                     db_message = ChatMessage(
-                        message_id=int(message_id),  # Use Redis system generated positive ID
                         channel_id=int(message_data["channel_id"]),
                         sender_id=int(message_data["sender_id"]),
                         content=message_data["content"],
@@ -326,6 +346,27 @@ class RedisMessageSystem:
                         uuid=message_data.get("uuid") or None,
                     )
 
+                    if existing is not None:
+                        # A legacy reservation may already belong to a different SQL message.
+                        if (
+                            existing.channel_id == db_message.channel_id
+                            and existing.sender_id == db_message.sender_id
+                            and existing.content == db_message.content
+                            and existing.type == db_message.type
+                            and existing.uuid == db_message.uuid
+                            and existing.timestamp.replace(microsecond=0) == db_message.timestamp.replace(microsecond=0)
+                        ):
+                            continue
+                        new_id = await self.save_message(session, db_message)
+                        logger.warning(f"Recovered queued message {message_id} under ID {new_id}")
+                        old_key = f"msg:{channel_id}:{message_id}"
+                        await self.redis.zrem(f"channel:{channel_id}:messages", old_key)
+                        await self.redis.delete(old_key)
+                        message_data["message_id"] = new_id
+                        await self._store_to_redis(new_id, channel_id, message_data)
+                        continue
+
+                    db_message.message_id = message_id
                     session.add(db_message)
 
                     logger.debug(f"Message {message_id} persisted to database")
@@ -354,22 +395,19 @@ class RedisMessageSystem:
 
     async def _warm_message_counter(self):
         try:
-            await self._sync_message_counter(reserve=False)
+            async with with_db() as session:
+                await self._get_counter(session)
+                await session.commit()
         except Exception as e:
             logger.error(f"Failed to initialize message counter: {e}")
 
-    async def _sync_message_counter(self, *, reserve: bool) -> int:
-        """Serialize workers on the shared row and commit reservations before publishing IDs."""
-        async with with_db() as session:
-            counter = (
-                await session.exec(select(ChatMessageCounter).where(ChatMessageCounter.id == 1).with_for_update())
-            ).one()
-            committed = (await session.exec(select(func.max(ChatMessage.message_id)))).one() or 0
-            floor = max(counter.last_id, committed)
-            last_id = await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, floor, int(reserve))
-            counter.last_id = last_id
-            await session.commit()
-            return last_id
+    async def _get_counter(self, session: AsyncSession) -> tuple[ChatMessageCounter, int]:
+        counter = (
+            await session.exec(select(ChatMessageCounter).where(ChatMessageCounter.id == 1).with_for_update())
+        ).one()
+        committed = (await session.exec(select(func.max(ChatMessage.message_id)))).one() or 0
+        counter.last_id = await self.redis.eval(_SYNC_COUNTER, 1, MESSAGE_COUNTER, max(counter.last_id, committed))
+        return counter, committed
 
     async def _cleanup_redis_keys(self):
         """Clean up potentially problematic Redis keys."""

@@ -59,17 +59,17 @@ class RankingCacheService:
         country_part = f":{country.upper()}" if country else ""
         return f"ranking:stats:{ruleset}:{type}{country_part}"
 
-    def _get_country_cache_key(self, ruleset: GameMode, page: int = 1) -> str:
+    def _get_country_cache_key(self, ruleset: GameMode, page: int, sort: Literal["performance", "score"]) -> str:
         """Generate country ranking cache key."""
-        return f"country_ranking:{ruleset}:page:{page}"
+        return f"country_ranking:{ruleset}:{sort}:page:{page}"
 
     def _get_country_stats_cache_key(self, ruleset: GameMode) -> str:
         """Generate country ranking statistics cache key."""
         return f"country_ranking:stats:{ruleset}"
 
-    def _get_team_cache_key(self, ruleset: GameMode, page: int = 1) -> str:
+    def _get_team_cache_key(self, ruleset: GameMode, page: int, sort: Literal["performance", "score"]) -> str:
         """Generate team ranking cache key."""
-        return f"team_ranking:{ruleset}:page:{page}"
+        return f"team_ranking:{ruleset}:{sort}:page:{page}"
 
     def _get_team_stats_cache_key(self, ruleset: GameMode) -> str:
         """Generate team ranking statistics cache key."""
@@ -159,10 +159,12 @@ class RankingCacheService:
         self,
         ruleset: GameMode,
         page: int = 1,
+        *,
+        sort: Literal["performance", "score"] = "performance",
     ) -> list[dict] | None:
         """Get cached country ranking data."""
         try:
-            cache_key = self._get_country_cache_key(ruleset, page)
+            cache_key = self._get_country_cache_key(ruleset, page, sort)
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -178,10 +180,12 @@ class RankingCacheService:
         ranking_data: list[dict],
         page: int = 1,
         ttl: int | None = None,
+        *,
+        sort: Literal["performance", "score"] = "performance",
     ) -> None:
         """Cache country ranking data."""
         try:
-            cache_key = self._get_country_cache_key(ruleset, page)
+            cache_key = self._get_country_cache_key(ruleset, page, sort)
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)
@@ -193,10 +197,12 @@ class RankingCacheService:
         self,
         ruleset: GameMode,
         page: int = 1,
+        *,
+        sort: Literal["performance", "score"] = "performance",
     ) -> list[dict] | None:
         """Get cached team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page)
+            cache_key = self._get_team_cache_key(ruleset, page, sort)
             cached_data = await self.redis.get(cache_key)
 
             if cached_data:
@@ -212,10 +218,12 @@ class RankingCacheService:
         ranking_data: list[dict],
         page: int = 1,
         ttl: int | None = None,
+        *,
+        sort: Literal["performance", "score"] = "performance",
     ) -> None:
         """Cache team ranking data."""
         try:
-            cache_key = self._get_team_cache_key(ruleset, page)
+            cache_key = self._get_team_cache_key(ruleset, page, sort)
             if ttl is None:
                 ttl = settings.ranking_cache_expire_minutes * 60
             await self.redis.set(cache_key, safe_json_dumps(ranking_data), ex=ttl)

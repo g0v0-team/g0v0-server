@@ -6,6 +6,8 @@ successful recalculation.
 """
 
 from app.calculating import CalculateError, pre_fetch_and_calculate_pp
+from app.database.item_attempts_count import ItemAttemptsCount
+from app.database.room import Room
 from app.database.score import Score, calculate_user_pp, rebuild_beatmap_best_pp
 from app.database.statistics import UserStatistics
 from app.dependencies.database import Database, Redis, get_redis, with_db
@@ -13,6 +15,7 @@ from app.dependencies.fetcher import Fetcher, get_fetcher
 from app.dependencies.scheduler import get_scheduler
 from app.fetcher.beatmap_raw import NoBeatmapError
 from app.log import logger
+from app.models.room import RoomCategory
 from app.models.score import GameMode
 from app.service.ranking_cache_service import get_ranking_cache_service
 from app.service.user_cache_service import get_user_cache_service
@@ -56,15 +59,25 @@ async def _apply_recalculated_pp(
         await lock_user(session, user_id)
 
     affected_maps = set()
+    affected_rooms = set()
     for score_id, (user_id, pp) in recalculated.items():
         score = await session.get(Score, score_id, with_for_update=True, populate_existing=True)
         if score is None or score.user_id != user_id or not score.processed:
             continue
         score.pp = pp
         affected_maps.add((user_id, score.gamemode, score.beatmap_id))
+        if score.room_id is not None:
+            affected_rooms.add((user_id, score.room_id))
         logger.debug("Staged recalculated PP for score {}: {}", score_id, pp)
 
     await session.flush()
+    for user_id, room_id in sorted(affected_rooms):
+        category = (await session.exec(select(Room.category).where(Room.id == room_id))).first()
+        if category is not None:
+            await ItemAttemptsCount.get_or_create(
+                room_id, user_id, session, include_failed=category == RoomCategory.REALTIME
+            )
+
     for user_id, gamemode, beatmap_id in affected_maps:
         await rebuild_beatmap_best_pp(session, user_id, gamemode, beatmap_id)
     await session.flush()

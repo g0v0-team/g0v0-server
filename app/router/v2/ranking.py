@@ -130,7 +130,7 @@ async def get_team_ranking(
     cache_service = get_ranking_cache_service(redis)
 
     # Try to get data from cache (team rankings)
-    cached_data = await cache_service.get_cached_team_ranking(ruleset, page)
+    cached_data = await cache_service.get_cached_team_ranking(ruleset, page, sort=sort)
     cached_stats = await cache_service.get_cached_team_stats(ruleset)
 
     if cached_data and cached_stats:
@@ -210,6 +210,7 @@ async def get_team_ranking(
         cache_data,
         page,
         ttl=settings.ranking_cache_expire_minutes * 60,
+        sort=sort,
     )
 
     # Cache statistics
@@ -323,7 +324,7 @@ async def get_country_ranking(
     cache_service = get_ranking_cache_service(redis)
 
     # Try to get data from cache
-    cached_data = await cache_service.get_cached_country_ranking(ruleset, page)
+    cached_data = await cache_service.get_cached_country_ranking(ruleset, page, sort=sort)
 
     if cached_data:
         # Return data from cache
@@ -390,6 +391,7 @@ async def get_country_ranking(
         cache_data,
         page,
         ttl=settings.ranking_cache_expire_minutes * 60,
+        sort=sort,
     )
 
     # Return current page results

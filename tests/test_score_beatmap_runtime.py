@@ -2,6 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from functools import partialmethod
 import sqlite3
+from typing import cast
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import unquote
@@ -13,7 +14,16 @@ from sqlalchemy import create_engine
 from sqlmodel import Session, col
 
 with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__, _env_file=None)):
-    from app.database import Beatmap, BeatmapModel, Beatmapset, Score, SearchBeatmapsetsResp, User
+    from app.database import (
+        Beatmap,
+        BeatmapDict,
+        BeatmapModel,
+        Beatmapset,
+        BeatmapsetDict,
+        Score,
+        SearchBeatmapsetsResp,
+        User,
+    )
     from app.database.score import get_top_scores_page
     from app.fetcher._base import TokenAuthError
     from app.models.beatmap import BeatmapRankStatus, SearchQueryModel
@@ -186,6 +196,23 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
             db.commit.assert_awaited_once()
             assert beatmap.id == 10
             assert session.get(Beatmap, 11) is not None
+
+            # A concurrent importer wins after the initial lookup and before the upstream response.
+            async def import_concurrently(_sid):
+                with Session(engine) as other:
+                    other.add(await Beatmapset.from_resp_no_save(cast(BeatmapsetDict, set_data)))
+                    other.add(await Beatmap.from_resp_no_save(db, cast(BeatmapDict, requested)))
+                    other.commit()
+                return set_data
+
+            requested = dict(requested, id=20, beatmapset_id=2)
+            set_data = dict(fetcher.get_beatmapset.return_value, id=2, beatmaps=[requested])
+            fetcher.get_beatmap.return_value = requested
+            fetcher.get_beatmapset.side_effect = import_concurrently
+            with patch.object(BeatmapModel, "transform", side_effect=lambda bm, **_kw: bm.id):
+                result = await batch_get_beatmaps(db, [10, 20], None, fetcher)
+            assert result == {"beatmaps": [10, 20]}
+            assert fetcher.get_beatmapset.await_count == 3
 
     async def test_added_difficulty_is_saved_before_cache_invalidation(self):
         db = AsyncMock()

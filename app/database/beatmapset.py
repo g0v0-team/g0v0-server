@@ -11,12 +11,13 @@ from app.config import settings
 from app.models.beatmap import BeatmapRankStatus, Genre, Language
 from app.models.score import GameMode
 
-from ._base import DatabaseModel, OnDemand, included, ondemand
+from ._base import DatabaseModel, OnDemand, included, is_duplicate_key, ondemand
 from .beatmap_playcounts import BeatmapPlaycounts
 from .user import User, UserDict
 
 from pydantic import BaseModel, BeforeValidator
 from sqlalchemy import JSON, Boolean, Column, DateTime, Text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import Field, Relationship, SQLModel, col, func, select
@@ -554,22 +555,29 @@ class Beatmapset(AsyncAttrs, BeatmapsetModel, table=True):
         from .beatmap import Beatmap
 
         beatmapset_id = resp["id"]
-        try:
-            if await session.get(cls, beatmapset_id) is None:
-                session.add(await cls.from_resp_no_save(resp))
-                await session.flush()
-            beatmaps = resp.get("beatmaps", [])
-            if requested is not None:
-                # Prefer the single-map response, even when the set omits this difficulty.
-                if requested.get("beatmapset_id") != beatmapset_id:
-                    raise ValueError("beatmapset_id does not match the requested beatmap")
-                session.add(await Beatmap.from_resp_no_save(session, requested))
-                from_ = requested["id"]
-            await Beatmap.stage_from_resp_batch(session, beatmaps, from_)
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+        for attempt in range(2):
+            try:
+                if await session.get(cls, beatmapset_id) is None:
+                    session.add(await cls.from_resp_no_save(resp))
+                    await session.flush()
+                if requested is not None:
+                    # Prefer the single-map response, even when the set omits this difficulty.
+                    if requested.get("beatmapset_id") != beatmapset_id:
+                        raise ValueError("beatmapset_id does not match the requested beatmap")
+                    from_ = requested["id"]
+                    if await session.get(Beatmap, from_) is None:
+                        session.add(await Beatmap.from_resp_no_save(session, requested))
+                await Beatmap.stage_from_resp_batch(session, resp.get("beatmaps", []), from_)
+                await session.commit()
+                break
+            except IntegrityError as exc:
+                await session.rollback()
+                # Another importer may have committed after our snapshot began.
+                if attempt or not is_duplicate_key(exc):
+                    raise
+            except Exception:
+                await session.rollback()
+                raise
         beatmapset = (await session.exec(select(Beatmapset).where(Beatmapset.id == beatmapset_id))).one()
         return beatmapset
 

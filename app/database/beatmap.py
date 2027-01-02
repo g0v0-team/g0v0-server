@@ -16,7 +16,7 @@ from app.models.mods import APIMod
 from app.models.performance import DifficultyAttributesUnion
 from app.models.score import GameMode
 
-from ._base import DatabaseModel, OnDemand, included, ondemand
+from ._base import DatabaseModel, OnDemand, included, is_duplicate_key, ondemand
 from .beatmap_playcounts import BeatmapPlaycounts
 from .beatmap_tags import BeatmapTagVote
 from .beatmapset import Beatmapset, BeatmapsetDict, BeatmapsetModel
@@ -26,6 +26,7 @@ from .user import User, UserDict, UserModel
 from pydantic import BaseModel, TypeAdapter
 from redis.asyncio import Redis
 from sqlalchemy import Column, DateTime
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
 from sqlmodel import VARCHAR, Field, Relationship, SQLModel, col, func, select
@@ -324,7 +325,13 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
         if existing is not None:
             return existing
         session.add(await cls.from_resp_no_save(session, resp))
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if not is_duplicate_key(exc) or (existing := await session.get(cls, resp_id)) is None:
+                raise
+            return existing
         return (await session.exec(select(Beatmap).where(Beatmap.id == resp_id))).one()
 
     @classmethod

@@ -163,14 +163,12 @@ class Bot:
             return
 
         msg = ChatMessage(
-            message_id=await redis_message_system.allocate_message_id(channel_id),
             channel_id=channel_id,
             content=content,
             sender_id=self.bot_user_id,
             type=MessageType.PLAIN,
         )
-        session.add(msg)
-        await session.commit()
+        await redis_message_system.save_message(session, msg)
         await session.refresh(msg)
         logger.debug(f"BanchoBot sent message to channel {channel_id}")
         resp = await ChatMessageModel.transform(msg, includes=["sender"])
