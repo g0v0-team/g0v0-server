@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
-import json
 from pathlib import Path
 import time
+from typing import Any
 
 from app.calculating import init_calculator
 from app.config import settings
@@ -17,9 +17,9 @@ from app.dependencies.fetcher import get_fetcher
 from app.dependencies.geoip import log_client_identity_configuration, refresh_trusted_proxies
 from app.dependencies.scheduler import start_scheduler, stop_scheduler
 from app.helpers import bg_tasks, utcnow
-from app.log import add_file_logger, system_logger
+from app.log import add_file_logger, log, system_logger
 from app.middleware.verify_session import VerifySessionMiddleware
-from app.models.error import RequestError
+from app.models.error import ErrorType, RequestError, build_error_payload
 from app.models.events.http import RequestHandledEvent, RequestReceivedEvent
 from app.models.mods import init_mods, init_ranked_mods
 from app.models.score import init_ruleset_registries
@@ -62,14 +62,16 @@ from app.tasks import (
 from app.v2_ipc import init_ipc
 from app.version import VERSION, version_check
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 import sentry_sdk
 from sqlmodel import func, select
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 add_file_logger()
+http_logger = log("HTTP")
 
 
 @asynccontextmanager
@@ -309,7 +311,7 @@ async def get_user_avatar_root(
     """用户头像重定向端点 (根路径)"""
     user = await session.get(User, user_id)
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise RequestError(ErrorType.USER_NOT_FOUND)
 
     avatar_url = user.avatar_url
     if not avatar_url:
@@ -329,7 +331,7 @@ async def get_screenshot(
     """用户提交的截图访问端点"""
     screenshot = (await session.exec(select(Screenshot).where(Screenshot.sha256_hash == sha256_hash))).first()
     if not screenshot:
-        raise HTTPException(status_code=404, detail="Screenshot not found")
+        raise RequestError(ErrorType.SCREENSHOT_NOT_FOUND)
 
     url = screenshot.url
     screenshot.hits += 1
@@ -369,30 +371,82 @@ async def health_check(database: Database):
     }
 
 
+VALIDATION_LOC_PREFIXES = frozenset({"body", "query", "path", "header", "cookie"})
+
+HTTP_STATUS_ERROR_TYPES: dict[int, ErrorType] = {
+    400: ErrorType.INVALID_REQUEST,
+    401: ErrorType.NOT_AUTHENTICATED,
+    403: ErrorType.FORBIDDEN,
+    404: ErrorType.NOT_FOUND,
+    429: ErrorType.RATE_LIMITED,
+    503: ErrorType.SERVICE_UNAVAILABLE,
+}
+
+
+def _collect_validation_fields(errors: list[dict[str, Any]]) -> list[str]:
+    fields: list[str] = []
+    for error in errors:
+        loc = error.get("loc", ())
+        parts = [str(part) for part in loc]
+        # The first part of loc is always the request location (body/query/path/...)
+        # The rest are the real field names (e.g. user page's body field)
+        if parts and parts[0] in VALIDATION_LOC_PREFIXES:
+            parts = parts[1:]
+        if parts:
+            field = ".".join(parts)
+            if field not in fields:
+                fields.append(field)
+    return fields
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):  # noqa: ARG001
-    return JSONResponse(
-        status_code=422,
-        content={
-            "error": json.dumps(exc.errors()),
-        },
-    )
+    fields = _collect_validation_fields(list(exc.errors()))
+    if fields:
+        error = RequestError(ErrorType.FIELDS_INVALID, {"args": ", ".join(fields)})
+    else:
+        error = RequestError(ErrorType.INVALID_REQUEST, status_code=422)
+    return JSONResponse(status_code=error.status_code, content=build_error_payload(error))
 
 
 @app.exception_handler(RequestError)
 async def request_error_handler(request: Request, exc: RequestError):  # noqa: ARG001
-    content = {
-        "error": exc.formatted_message,
-        "msg_key": exc.msg_key,
-    }
-
-    content.update(exc.details)
-    return JSONResponse(status_code=exc.status_code, content=content)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=build_error_payload(exc),
+        headers=exc.headers,
+    )
 
 
-@app.exception_handler(exc_class_or_status_code=HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException):  # noqa: ARG001
-    return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):  # noqa: ARG001
+    headers = dict(exc.headers) if exc.headers else None
+    error_type = HTTP_STATUS_ERROR_TYPES.get(exc.status_code)
+    if error_type is None:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.detail},
+            headers=headers,
+        )
+
+    error = RequestError(
+        error_type,
+        status_code=exc.status_code,
+        message=str(exc.detail),
+        headers=headers,
+    )
+    return JSONResponse(
+        status_code=error.status_code,
+        content=build_error_payload(error),
+        headers=error.headers,
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    http_logger.opt(exception=exc).error("Unhandled exception while handling {} {}", request.method, request.url.path)
+    error = RequestError(ErrorType.INTERNAL)
+    return JSONResponse(status_code=500, content=build_error_payload(error))
 
 
 @app.middleware("http")

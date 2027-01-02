@@ -26,6 +26,7 @@ from app.dependencies.geoip import IPAddress, get_geoip_helper
 from app.dependencies.param import BodyOrForm
 from app.dependencies.user import ClientUser, get_first_party_user, get_optional_user
 from app.helpers import api_doc, asset_proxy_response
+from app.log import log
 from app.models.beatmap import SearchQueryModel
 from app.models.error import ErrorType, RequestError
 from app.models.events.beatmapset import BeatmapsetFavouriteChangedEvent, BeatmapsetRatedEvent
@@ -49,6 +50,8 @@ from httpx import HTTPError
 from pydantic import BaseModel, Field
 from sqlalchemy.dialects.mysql import insert
 from sqlmodel import col, exists, func, select
+
+logger = log("Beatmapset")
 
 
 class BeatmapsetRatingResponse(BaseModel):
@@ -132,7 +135,7 @@ async def search_beatmapset(
     if query.s in ("mine", "favourites"):
         unsupported.append(query.s)
     if unsupported:
-        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"filters": ", ".join(unsupported)})
+        raise RequestError(ErrorType.UNSUPPORTED_BEATMAPSET_SEARCH_FILTER, {"args": ", ".join(unsupported)})
 
     # Generate hash for query and cursor for caching
     query_hash = generate_hash(query.model_dump())
@@ -151,7 +154,8 @@ async def search_beatmapset(
         await cache_service.cache_search_result(query_hash, cursor_hash, sets.model_dump())
         return sets
     except HTTPError as e:
-        raise RequestError(ErrorType.INTERNAL, {"message": str(e)}) from e
+        logger.opt(exception=e).error("Failed to search beatmapsets for query {}", query)
+        raise RequestError(ErrorType.INTERNAL, message="Failed to search beatmapsets") from e
 
 
 @router.get(

@@ -39,6 +39,15 @@ class ErrorType(Enum):
     SESSION_FALLBACK_UNNEEDED = ErrorEntry(
         "session_fallback_unneeded", 400, "Fallback is unnecessary for the current session"
     )
+    VERIFICATION_FAILED = ErrorEntry("verification_failed", 401, "Verification failed")
+    TOTP_UNAVAILABLE_SWITCHED_TO_MAIL = ErrorEntry(
+        "totp_unavailable_switched_to_mail", 401, "User TOTP is unavailable, switched to email verification"
+    )
+    VERIFICATION_REISSUE_UNAVAILABLE = ErrorEntry(
+        "verification_reissue_unavailable",
+        400,
+        "Verification code cannot be reissued for the current session",
+    )
 
     # Not found
     NOT_FOUND = ErrorEntry("not_found", 404, "Not found")
@@ -77,12 +86,13 @@ class ErrorType(Enum):
     # Validation / bad request
     INVALID_REQUEST = ErrorEntry("invalid_request", 400, "Invalid request")
     FIELDS_MISSING = ErrorEntry("fields_missing", 422, "The following fields are required: {required}")
+    FIELDS_INVALID = ErrorEntry("fields_invalid", 422, "The following fields are invalid or missing: {args}")
     INVALID_RULESET_ID = ErrorEntry("invalid_ruleset_id", 422, "Invalid ruleset ID")
     INVALID_BEATMAPSET_TYPE = ErrorEntry("invalid_beatmapset_type", 422, "Invalid beatmapset type")
     UNSUPPORTED_BEATMAPSET_SEARCH_FILTER = ErrorEntry(
         "unsupported_beatmapset_search_filter",
         400,
-        "These beatmap search filters are not supported on this server: {filters}",
+        "These beatmap search filters are not supported on this server: {args}",
     )
     BEATMAP_LOOKUP_ARGS_MISSING = ErrorEntry(
         "beatmap_lookup_args_missing",
@@ -181,11 +191,11 @@ class ErrorType(Enum):
     )
 
     # File / IO
-    FILE_SIZE_EXCEEDS_LIMIT = ErrorEntry("file_size_exceeds_limit", 422, "File size exceeds 10MB limit")
+    FILE_SIZE_EXCEEDS_LIMIT = ErrorEntry("file_size_exceeds_limit", 422, "File size exceeds the limit")
     FILE_EMPTY = ErrorEntry("file_empty", 422, "File cannot be empty")
     INVALID_IMAGE_FORMAT = ErrorEntry("invalid_image_format", 422, "Invalid image format")
     IMAGE_DIMENSIONS_EXCEED_LIMIT = ErrorEntry(
-        "image_dimensions_exceed_limit", 422, "Image size exceeds the limit of {args}"
+        "image_dimensions_exceed_limit", 422, "Image dimensions exceed the limit of {args}"
     )
     ERROR_PROCESSING_IMAGE = ErrorEntry("error_processing_image", 422, "Error processing image: {args}")
     AUDIO_FILE_TOO_LARGE = ErrorEntry("audio_file_too_large", 413, "Audio file too large")
@@ -276,8 +286,17 @@ class ErrorType(Enum):
         "more than one scope at a time.",
     )
     SIGNIN_INFO_REQUIRED = ErrorEntry("signin_info_required", 422, "Username and password required")
+    PASSWORD_TOO_SHORT = ErrorEntry("password_too_short", 400, "Password must be at least 6 characters")
+    PASSWORD_RESET_CODE_INVALID = ErrorEntry("password_reset_code_invalid", 400, "Verification code invalid or expired")
     INVALID_VERIFICATION_TOKEN = ErrorEntry("invalid_verification_token", 422, "Invalid or expired verification token")
     REFRESH_TOKEN_REQUIRED = ErrorEntry("refresh_token_required", 422, "Refresh token required")
+
+    # Generic HTTP / infrastructure
+    RATE_LIMITED = ErrorEntry("rate_limited", 429, "Too many requests. Please try again later.")
+    SERVICE_UNAVAILABLE = ErrorEntry(
+        "service_unavailable", 503, "Service temporarily unavailable, please try again later."
+    )
+    EMAIL_SEND_FAILED = ErrorEntry("email_send_failed", 503, "Failed to send the email. Please try again later.")
     INVALID_REFRESH_TOKEN = ErrorEntry("invalid_refresh_token", 403, "Invalid refresh token")
     AUTH_CODE_REQUIRED = ErrorEntry("auth_code_required", 422, "Authorization code required")
     INVALID_AUTH_CODE = ErrorEntry("invalid_auth_code", 403, "Invalid authorization code")
@@ -293,6 +312,9 @@ class ErrorType(Enum):
     )
 
 
+RESERVED_ERROR_KEYS = frozenset({"error", "msg_key", "error_description"})
+
+
 @dataclass
 class RequestError(Exception):
     """
@@ -305,12 +327,18 @@ class RequestError(Exception):
         msg_key (str): The key of the error message for localization.
         status_code (int): The status code should be responded, defaults to 422 to match osu!api's behavior.
         message (str): The fallback message for clients without localization support.
+        details (dict[str, Any]): Extra fields merged into the response body.
+        oauth_error_code (str | None): OAuth 2 machine-readable error code. When set the response keeps the
+            OAuth body format: `error` carries the code and `error_description` the readable message.
 
     Args:
         error_type (ErrorType): The error type to initialize from.
-        details (Any | None): Details to include in the response.
-        status_code (int): Overrides the default one given by the error type.
+        details (dict[str, Any] | None): Details to include in the response.
+        status_code (int | None): Overrides the default one given by the error type.
         headers (dict[str, str] | None): Will be attached to the response header.
+        message (str | None): Verbatim client-facing message overriding the ErrorType fallback.
+            Use this instead of putting an `error` key into `details`.
+        oauth_error_code (str | None): OAuth 2 error code for OAuth endpoints.
     """
 
     status_code: int
@@ -318,15 +346,19 @@ class RequestError(Exception):
     message: str
     details: dict[str, Any]
     headers: dict[str, str] | None = None
+    oauth_error_code: str | None = None
+    _message_override: bool = False
 
     @property
     def formatted_message(self) -> str:
+        if self._message_override:
+            return self.message
         try:
             return self.message.format(**self.details)
         # The argument list doesn't exist
         except KeyError:
             return self.message
-        except IndexError as e:
+        except (IndexError, ValueError) as e:
             logger.error(f"Error while formatting error message: {e}")
             return self.message
 
@@ -337,18 +369,44 @@ class RequestError(Exception):
         *,
         status_code: int | None = None,
         headers: dict[str, str] | None = None,
+        message: str | None = None,
+        oauth_error_code: str | None = None,
     ):
         value: ErrorEntry = error_type.value
         self.status_code = status_code if status_code is not None else value.status_code
         self.msg_key = value.message
-        self.message = value.fallback
+        self.message = message or value.fallback
+        self._message_override = bool(message)
         self.headers = headers
+        self.oauth_error_code = oauth_error_code
 
         # Optional details
         self.details = details or {}
+        reserved = RESERVED_ERROR_KEYS.intersection(self.details)
+        if reserved:
+            raise ValueError(f"RequestError details must not contain reserved keys: {sorted(reserved)}")
 
     def __repr__(self):
         return f"<RequestError '{self.msg_key}', code={self.status_code}>"
+
+
+def build_error_payload(error: RequestError) -> dict[str, Any]:
+    """Serialize a RequestError into the JSON body shared by all HTTP error handlers."""
+    content: dict[str, Any] = {
+        "error": error.formatted_message,
+        "msg_key": error.msg_key,
+    }
+
+    if error.oauth_error_code is not None:
+        content["error"] = error.oauth_error_code
+        content["error_description"] = error.formatted_message
+
+    for key, value in error.details.items():
+        if key in RESERVED_ERROR_KEYS:
+            continue
+        content[key] = value
+
+    return content
 
 
 class FieldMissingError(RequestError):

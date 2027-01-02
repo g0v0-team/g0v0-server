@@ -160,14 +160,14 @@ def _validate_playlist_items(items: list[dict[str, Any]]) -> None:
         if item["beatmap_id"] is None:
             raise RequestError(
                 ErrorType.MISSING_BEATMAP_ID_PLAYLIST,
-                {"error": f"Playlist item at index {idx} missing beatmap_id"},
+                message=f"Playlist item at index {idx} missing beatmap_id",
             )
 
         ruleset_id = item["ruleset_id"]
         if not isinstance(ruleset_id, int):
             raise RequestError(
                 ErrorType.INVALID_RULESET_ID,
-                {"error": f"Playlist item at index {idx} has invalid ruleset_id {ruleset_id}"},
+                message=f"Playlist item at index {idx} has invalid ruleset_id {ruleset_id}",
             )
 
         win_condition = item.get("win_condition", WinCondition.SCORE)
@@ -175,7 +175,7 @@ def _validate_playlist_items(items: list[dict[str, Any]]) -> None:
         if freestyle and win_condition not in {WinCondition.SCORE, WinCondition.ACCURACY}:
             raise RequestError(
                 ErrorType.PLAYLIST_WIN_CONDITION_INVALID,
-                {"error": f"Playlist item at index {idx} has invalid win_condition {win_condition} for freestyle mode"},
+                message=f"Playlist item at index {idx} has invalid win_condition {win_condition} for freestyle mode",
             )
 
 

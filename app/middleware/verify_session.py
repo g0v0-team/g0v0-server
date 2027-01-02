@@ -8,7 +8,7 @@ from app.database import User
 from app.dependencies.database import get_redis, with_db
 from app.helpers import extract_user_agent
 from app.log import log
-from app.models.error import ErrorType, RequestError
+from app.models.error import ErrorType, RequestError, build_error_payload
 from app.service.auth_security import bearer_token
 from app.service.verification_service import (
     EmailVerificationService,
@@ -78,17 +78,15 @@ class VerifySessionMiddleware(BaseHTTPMiddleware):
                                 user_agent=extract_user_agent(request.headers.get("User-Agent")),
                                 country_code=user.country_code,
                             )
-                        return JSONResponse(
-                            status_code=401,
-                            content={"method": state.method or "mail", "message": "Session verification required"},
-                        )
+                        raise RequestError(ErrorType.USER_NOT_VERIFIED, {"method": state.method or "mail"})
         except RequestError as error:
             return JSONResponse(
                 status_code=error.status_code,
                 headers=error.headers,
-                content={"error": error.formatted_message, "msg_key": error.msg_key, **error.details},
+                content=build_error_payload(error),
             )
         except Exception as error:
-            logger.error("Session authentication infrastructure failed ({})", type(error).__name__)
-            return JSONResponse(status_code=500, content={"error": "Internal Server Error"})
+            logger.opt(exception=error).error("Session authentication infrastructure failed")
+            error_response = RequestError(ErrorType.INTERNAL, message="Internal Server Error")
+            return JSONResponse(status_code=500, content=build_error_payload(error_response))
         return await call_next(request)

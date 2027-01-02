@@ -135,10 +135,10 @@ async def update_userpage(
 
     except UserpageError as e:
         # 使用官方格式的错误响应：{'error': message}
-        raise RequestError(ErrorType.INVALID_REQUEST, {"error": e.message})
+        raise RequestError(ErrorType.INVALID_REQUEST, message=e.message)
     except Exception:
         logger.exception(f"Failed to update user page for user {current_user.id}")
-        raise RequestError(ErrorType.INTERNAL, {"error": "Failed to update user page"})
+        raise RequestError(ErrorType.INTERNAL, message="Failed to update user page")
 
 
 @router.post(
@@ -167,7 +167,7 @@ async def validate_bbcode(
         return ValidateBBCodeResponse(valid=False, errors=[e.message], preview={"raw": request.content, "html": ""})
     except Exception:
         logger.exception("Failed to validate BBCode content")
-        raise RequestError(ErrorType.INTERNAL, {"error": "Failed to validate BBCode"})
+        raise RequestError(ErrorType.INTERNAL, message="Failed to validate BBCode")
 
 
 class Preferences(BaseModel):
