@@ -110,8 +110,10 @@ async def download_replay(
             raise RequestError(ErrorType.INVALID_REQUEST)
 
     filepath = score_record.replay_filename
-    if not await storage_service.is_exists(filepath):
-        raise RequestError(ErrorType.REPLAY_FILE_NOT_FOUND)
+    try:
+        data = await storage_service.read_file(filepath)
+    except FileNotFoundError as exc:
+        raise RequestError(ErrorType.REPLAY_FILE_NOT_FOUND) from exc
 
     replay_watched_count = (
         await session.exec(
@@ -134,7 +136,5 @@ async def download_replay(
     hub.emit(ReplayDownloadedEvent(score_id=score_record.id, owner_user_id=score_record.user_id))
 
     await session.commit()
-
-    data = await storage_service.read_file(filepath)
 
     return ReplayModel(content=base64.b64encode(data).decode("utf-8"), encoding="base64")

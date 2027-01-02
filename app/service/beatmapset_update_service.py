@@ -69,7 +69,7 @@ SCHEDULER_INTERVAL_MINUTES = 2
 
 
 class EnsuredBeatmap(BeatmapDict):
-    checksum: str
+    checksum: str | None
     ranked: int
 
 
@@ -133,7 +133,7 @@ class ProcessingBeatmapset:
             saved = next((s for s in self.record.beatmaps if s["beatmap_id"] == bm["id"]), None)
             if not saved or saved["is_deleted"]:
                 changed_beatmaps.append(ChangedBeatmap(bm["id"], BeatmapChangeType.MAP_ADDED))
-            elif saved["md5"] != bm["checksum"]:
+            elif saved["md5"] != (bm["checksum"] or ""):
                 changed_beatmaps.append(ChangedBeatmap(bm["id"], BeatmapChangeType.MAP_UPDATED))
             elif saved["beatmap_status"] != BeatmapRankStatus(bm["ranked"]):
                 changed_beatmaps.append(ChangedBeatmap(bm["id"], BeatmapChangeType.STATUS_CHANGED))
@@ -220,7 +220,7 @@ class BeatmapsetUpdateService:
                     beatmaps = [
                         SavedBeatmapMeta(
                             beatmap_id=bm.id,
-                            md5=bm.checksum,
+                            md5=bm.checksum or "",
                             is_deleted=False,
                             beatmap_status=BeatmapRankStatus(bm.beatmap_status),
                         )
@@ -342,7 +342,7 @@ class BeatmapsetUpdateService:
             record.beatmaps = [
                 SavedBeatmapMeta(
                     beatmap_id=bm["id"],
-                    md5=bm["checksum"],
+                    md5=bm["checksum"] or "",
                     is_deleted=False,
                     beatmap_status=BeatmapRankStatus(bm["ranked"]),
                 )
@@ -431,7 +431,7 @@ class BeatmapsetUpdateService:
                     logger.opt(colors=True).info(
                         f"<g>[{beatmap['beatmapset_id']}]</g> adding beatmap <blue>{beatmap['id']}</blue>"
                     )
-                    await Beatmap.from_resp_no_save(session, beatmap)  # pyright: ignore[reportArgumentType]
+                    await Beatmap.from_resp(session, beatmap)  # pyright: ignore[reportArgumentType]
                 else:
                     beatmap = beatmaps.get(change.beatmap_id)
                     if not beatmap:

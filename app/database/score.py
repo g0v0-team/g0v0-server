@@ -1055,6 +1055,18 @@ async def calculate_user_pp(session: AsyncSession, user_id: int, mode: GameMode)
     return pp_sum, acc_sum
 
 
+async def get_top_scores_page(session: AsyncSession, ruleset: GameMode, page: int) -> Sequence[Score]:
+    """Use the same deterministic order for direct and cached top-score pages."""
+    query = (
+        select(Score)
+        .where(Score.gamemode == ruleset, col(Score.id).in_(BestScore.ranked_score_ids(ruleset)))
+        .order_by(col(Score.pp).desc(), col(Score.id))
+        .offset((page - 1) * 50)
+        .limit(50)
+    )
+    return (await session.exec(query)).all()
+
+
 async def get_user_best_pp(
     session: AsyncSession,
     user: int,
@@ -1174,7 +1186,7 @@ async def process_score(
         started_at=score_token.created_at,
         user_id=user.id,
         preserve=info.passed,
-        map_md5=beatmap.checksum,
+        map_md5=beatmap.checksum or "",
         has_replay=False,
         type="lazer",
         n300=info.statistics.get(HitResult.GREAT, 0),
@@ -1359,7 +1371,7 @@ async def _process_score_events(score: "Score", session: AsyncSession):
                 },
                 "user": {
                     "username": username,
-                    "url": settings.web_url + "users/" + str(displaced_score.user.id),
+                    "url": settings.web_url + "users/" + str(displaced_score.user_id),
                 },
             }
             session.add(rank_lost_event)

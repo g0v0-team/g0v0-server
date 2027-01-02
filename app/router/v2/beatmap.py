@@ -4,7 +4,6 @@ This module provides endpoints for retrieving beatmap information, including
 single beatmap lookups, batch retrieval, and difficulty attribute calculations.
 """
 
-import asyncio
 import hashlib
 import json
 from typing import Annotated
@@ -71,6 +70,8 @@ async def lookup_beatmap(
     """
     if id is None and md5 is None and filename is None:
         raise RequestError(ErrorType.BEATMAP_LOOKUP_ARGS_MISSING)
+    if id is None and not md5:
+        raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
     try:
         beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=id, md5=md5)
     except HTTPError:
@@ -163,18 +164,19 @@ async def batch_get_beatmaps(
     if not beatmap_ids:
         beatmaps = (await db.exec(select(Beatmap).order_by(col(Beatmap.last_updated).desc()).limit(50))).all()
     else:
-        beatmaps = list((await db.exec(select(Beatmap).where(col(Beatmap.id).in_(beatmap_ids)).limit(50))).all())
-        not_found_beatmaps = [bid for bid in beatmap_ids if bid not in [bm.id for bm in beatmaps]]
-        beatmaps.extend(
-            beatmap
-            for beatmap in await asyncio.gather(
-                *[Beatmap.get_or_fetch(db, fetcher, bid=bid) for bid in not_found_beatmaps],
-                return_exceptions=True,
-            )
-            if isinstance(beatmap, Beatmap)
-        )
-        for beatmap in beatmaps:
-            await db.refresh(beatmap)
+        ids = list(dict.fromkeys(beatmap_ids))[:50]
+        query = select(Beatmap).where(col(Beatmap.id).in_(ids))
+        beatmaps = (await db.exec(query)).all()
+        missing = set(ids) - {beatmap.id for beatmap in beatmaps}
+        if missing:
+            # Imports commit on the shared session and expire previously loaded rows.
+            for bid in ids:
+                if bid in missing:
+                    try:
+                        await Beatmap.get_or_fetch(db, fetcher, bid=bid)
+                    except HTTPError:
+                        continue
+            beatmaps = (await db.exec(query)).all()
     if current_user is not None:
         await db.refresh(current_user)
     return {
@@ -241,9 +243,15 @@ async def get_beatmap_attributes(
                 mods_.append(APIMod(acronym=i, settings={}))
     mods_.sort(key=lambda x: x["acronym"])
     if ruleset_id is not None and ruleset is None:
-        ruleset = GameMode.from_int(ruleset_id)
+        try:
+            ruleset = GameMode.from_int(ruleset_id)
+        except KeyError as exc:
+            raise RequestError(ErrorType.INVALID_RULESET_ID) from exc
     if ruleset is None:
-        beatmap_db = await Beatmap.get_or_fetch(db, fetcher, beatmap_id)
+        try:
+            beatmap_db = await Beatmap.get_or_fetch(db, fetcher, beatmap_id)
+        except HTTPStatusError as exc:
+            raise RequestError(ErrorType.BEATMAP_NOT_FOUND) from exc
         ruleset = beatmap_db.mode
     key = (
         f"beatmap:{beatmap_id}:{ruleset}:"

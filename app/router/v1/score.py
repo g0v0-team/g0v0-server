@@ -79,6 +79,7 @@ class V1Score(AllStrModel):
         Returns:
             A V1Score instance with all fields populated.
         """
+        await score.awaitable_attrs.beatmap
         return cls(
             beatmap_id=score.beatmap_id,
             username=score.user.username,

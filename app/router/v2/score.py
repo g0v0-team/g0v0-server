@@ -85,8 +85,10 @@ from fastapi import (
     Response,
     Security,
 )
+from httpx import HTTPStatusError
 from pydantic import BaseModel
 from pyrate_limiter import Duration, Rate
+from sqlalchemy import inspect
 from sqlmodel import col, exists, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -572,7 +574,7 @@ async def download_score_replay(
         storage_service: Storage service for file access.
 
     Returns:
-        RedirectResponse: Redirect to the replay file URL.
+        Response: Replay bytes with an attachment filename.
 
     Raises:
         RequestError: If score or replay file is not found.
@@ -591,17 +593,21 @@ async def download_score_replay(
     ended_at = score.ended_at
     beatmap_id = score.beatmap_id
 
-    if not await storage_service.is_exists(filepath):
-        raise RequestError(ErrorType.REPLAY_FILE_NOT_FOUND)
+    try:
+        data = await storage_service.read_file(filepath)
+    except FileNotFoundError as exc:
+        raise RequestError(ErrorType.REPLAY_FILE_NOT_FOUND) from exc
 
     is_friend = user_id is not None and (
         score.user_id == user_id
         or (
             await db.exec(
-                select(exists()).where(
-                    Relationship.user_id == user_id,
-                    Relationship.target_id == score.user_id,
-                    Relationship.type == RelationshipType.FOLLOW,
+                select(
+                    exists().where(
+                        col(Relationship.user_id) == user_id,
+                        col(Relationship.target_id) == owner_id,
+                        col(Relationship.type) == RelationshipType.FOLLOW,
+                    )
                 )
             )
         ).first()
@@ -636,15 +642,14 @@ async def download_score_replay(
     if beatmap is None:
         raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
 
-    filename = f"{owner_username} playing {beatmap.beatmapset.artist} - {beatmap.beatmapset.title} [{beatmap.version}] {gamemode.readable} ({ended_at:%Y-%m-%d}).osr"  # noqa: E501
-    encoded_filename = quote(filename)
-    if encoded_filename != filename:
-        content_disposition = f"attatchment; filename*=utf-8'' filename = \"{filename}\""  # RFC 5987
-    else:
-        content_disposition = f'attachment; filename="{filename}"'
+    filename = (
+        f"{owner_username} playing {beatmap.beatmapset.artist} - {beatmap.beatmapset.title} "
+        f"[{beatmap.version}] {gamemode.readable()} ({ended_at:%Y-%m-%d}).osr"
+    )
+    content_disposition = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
 
     return Response(
-        await storage_service.read_file(filepath),
+        data,
         headers={"Content-Type": "application/x-osu-replay", "Content-Disposition": content_disposition},
     )
 
@@ -789,14 +794,21 @@ async def create_solo_score(
         )
         raise RequestError(ErrorType.INVALID_CLIENT_HASH)
 
-    beatmap = await Beatmap.get_or_fetch(db, fetcher, md5=beatmap_hash)
+    if not beatmap_hash:
+        raise RequestError(ErrorType.INVALID_OR_MISSING_BEATMAP_HASH)
+    try:
+        beatmap = await Beatmap.get_or_fetch(db, fetcher, md5=beatmap_hash)
+    except HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise RequestError(ErrorType.INVALID_OR_MISSING_BEATMAP_HASH) from exc
+        raise
     if not beatmap or beatmap.id != beatmap_id:
         raise RequestError(ErrorType.INVALID_OR_MISSING_BEATMAP_HASH)
 
     result = gamemode.check_ruleset_version(ruleset_hash)
     if not result:
         logger.info(
-            f"Ruleset version check failed for user {current_user.id} on beatmap {beatmap_id} "
+            f"Ruleset version check failed for user {user_id} on beatmap {beatmap_id} "
             f"(ruleset: {ruleset_id}, hash: {ruleset_hash})"
         )
 
@@ -972,9 +984,19 @@ async def create_playlist_score(
         if item.beatmap_id != beatmap_id:
             raise RequestError(ErrorType.BEATMAP_ID_MISMATCH_PLAYLIST_ITEM)
     else:
-        beatmap = await Beatmap.get_or_fetch(session, fetcher, bid=beatmap_id)
+        try:
+            beatmap = await Beatmap.get_or_fetch(session, fetcher, bid=beatmap_id)
+        except HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise RequestError(ErrorType.BEATMAP_NOT_FOUND) from exc
+            raise
         if not beatmap:
             raise RequestError(ErrorType.BEATMAP_NOT_FOUND)
+        # A cache miss can commit the import and expire both room and playlist.
+        if inspect(item, raiseerr=True).expired:
+            await session.refresh(item)
+        if inspect(room, raiseerr=True).expired:
+            await session.refresh(room)
         if beatmap.beatmapset_id != item.beatmap.beatmapset_id:
             raise RequestError(ErrorType.BEATMAPSET_MISMATCH_PLAYLIST_ITEM)
         if beatmap.mode != GameMode.OSU and beatmap.mode != gamemode:

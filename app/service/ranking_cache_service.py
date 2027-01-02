@@ -5,7 +5,6 @@ Caches user ranking data to reduce database load.
 
 import asyncio
 import json
-import sys
 from typing import TYPE_CHECKING, Literal
 
 from app.config import settings
@@ -362,7 +361,9 @@ class RankingCacheService:
                     # Convert to response format and ensure proper serialization
                     ranking_data = []
                     for statistics in statistics_data:
-                        user_stats_resp = await UserStatisticsModel.transform(statistics, includes=include)
+                        user_stats_resp = await UserStatisticsModel.transform(
+                            statistics, includes=include, user_country=country
+                        )
 
                         user_dict = user_stats_resp
 
@@ -495,12 +496,7 @@ class RankingCacheService:
         self, session: AsyncSession, ruleset: GameMode, max_pages: int | None = None
     ) -> None:
         """Refresh top scores cache."""
-        from app.database import BestScore, Score, ScoreModel
-
-        wheres = [
-            Score.gamemode == ruleset,
-            col(Score.id).in_(BestScore.ranked_score_ids(ruleset)),
-        ]
+        from app.database.score import ScoreModel, get_top_scores_page
 
         if self._refreshing:
             logger.debug(f"Top scores cache refresh already in progress for {ruleset}")
@@ -515,25 +511,7 @@ class RankingCacheService:
 
             # Get top scores
             for page in range(1, max_pages + 1):
-                if page == 1:
-                    cursor = sys.maxsize
-                else:
-                    cursor = (
-                        await session.exec(
-                            select(Score.pp)
-                            .where(*wheres)
-                            .order_by(col(Score.pp).desc())
-                            .offset((page - 1) * 50 - 1)
-                            .limit(1)
-                        )
-                    ).first()
-                    if cursor is None:
-                        break
-                scores = (
-                    await session.exec(
-                        select(Score).where(*wheres, col(Score.pp) <= cursor).order_by(col(Score.pp).desc()).limit(50)
-                    )
-                ).all()
+                scores = await get_top_scores_page(session, ruleset, page)
                 data = [
                     await score.to_resp(
                         session, api_version=NEW_SCORE_FORMAT_VER + 1, includes=ScoreModel.DEFAULT_SCORE_INCLUDES
@@ -542,7 +520,8 @@ class RankingCacheService:
                 ]
                 await self.cache_top_scores(data, ruleset, page)
 
-                await asyncio.sleep(0.1)
+                if page < max_pages:
+                    await asyncio.sleep(0.1)
 
             logger.info(f"Completed top scores cache refresh for {ruleset}")
 
@@ -571,43 +550,18 @@ class RankingCacheService:
 
         top_countries = [country for country, _ in countries_query]
 
-        refresh_tasks = []
-
-        # Global rankings
-        for mode in game_modes:
-            for ranking_type in ranking_types:
-                task = self.refresh_ranking_cache(session, mode, ranking_type)
-                refresh_tasks.append(task)
-
-        # Country rankings (top 20 countries only)
-        for country in top_countries:
+        # Each refresh uses the same session and the service-wide refresh guard.
+        for country in (None, *top_countries):
             for mode in game_modes:
                 for ranking_type in ranking_types:
-                    task = self.refresh_ranking_cache(session, mode, ranking_type, country)
-                    refresh_tasks.append(task)
+                    await self.refresh_ranking_cache(session, mode, ranking_type, country)
 
         # Regional rankings
         for mode in game_modes:
-            task = self.refresh_country_ranking_cache(session, mode)
-            refresh_tasks.append(task)
+            await self.refresh_country_ranking_cache(session, mode)
+            await self.refresh_top_scores_cache(session, mode)
 
-            task = self.refresh_top_scores_cache(session, mode)
-            refresh_tasks.append(task)
-
-        # Concurrent refresh with limited parallelism
-        semaphore = asyncio.Semaphore(15)
-
-        async def bounded_refresh(task):
-            async with semaphore:
-                await task
-
-        bounded_tasks = [bounded_refresh(task) for task in refresh_tasks]
-
-        try:
-            await asyncio.gather(*bounded_tasks, return_exceptions=True)
-            logger.info("All ranking cache refresh completed")
-        except Exception as e:
-            logger.error(f"Error in batch ranking cache refresh: {e}")
+        logger.info("All ranking cache refresh completed")
 
     async def invalidate_cache(
         self,

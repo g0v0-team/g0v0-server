@@ -28,7 +28,7 @@ from redis.asyncio import Redis
 from sqlalchemy import Column, DateTime
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
-from sqlmodel import VARCHAR, Field, Relationship, SQLModel, col, exists, func, select
+from sqlmodel import VARCHAR, Field, Relationship, SQLModel, col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -54,7 +54,7 @@ class BeatmapDict(TypedDict):
     version: str
     url: str
 
-    checksum: NotRequired[str]
+    checksum: NotRequired[str | None]
     max_combo: NotRequired[int | None]
     ar: NotRequired[float]
     cs: NotRequired[float]
@@ -127,7 +127,7 @@ class BeatmapModel(DatabaseModel[BeatmapDict]):
 
     url: OnDemand[str]
     # optional
-    checksum: OnDemand[str] = Field(sa_column=Column(VARCHAR(32), index=True))
+    checksum: OnDemand[str | None] = Field(default=None, sa_column=Column(VARCHAR(32), index=True))
     max_combo: OnDemand[int | None] = Field(default=0)
     # TODO: owners
 
@@ -317,21 +317,22 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
 
     @classmethod
     async def from_resp(cls, session: AsyncSession, resp: BeatmapDict) -> "Beatmap":
-        beatmap = await cls.from_resp_no_save(session, resp)
         resp_id = resp.get("id")
         if resp_id is None:
             raise ValueError("id is required")
-        if not (await session.exec(select(exists()).where(Beatmap.id == resp_id))).first():
-            session.add(beatmap)
-            await session.commit()
+        existing = await session.get(cls, resp_id)
+        if existing is not None:
+            return existing
+        session.add(await cls.from_resp_no_save(session, resp))
+        await session.commit()
         return (await session.exec(select(Beatmap).where(Beatmap.id == resp_id))).one()
 
     @classmethod
     async def from_resp_batch(cls, session: AsyncSession, inp: list[BeatmapDict], from_: int = 0) -> list["Beatmap"]:
-        beatmaps = []
+        candidates = {}
         for resp_dict in inp:
             bid = resp_dict.get("id")
-            if bid == from_ or bid is None:
+            if bid == from_ or bid is None or bid in candidates:
                 continue
 
             beatmapset_id = resp_dict.get("beatmapset_id")
@@ -339,24 +340,18 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
             if beatmapset_id is None or ranked is None:
                 continue
 
-            # Create beatmap dict, removing beatmapset
-            d = {k: v for k, v in resp_dict.items() if k != "beatmapset"}
+            candidates[bid] = resp_dict
+        if not candidates:
+            return []
 
-            beatmap = Beatmap.model_validate(
-                {
-                    **d,
-                    "beatmapset_id": beatmapset_id,
-                    "id": bid,
-                    "beatmap_status": BeatmapRankStatus(ranked),
-                }
-            )
-            if not (await session.exec(select(exists()).where(Beatmap.id == bid))).first():
-                session.add(beatmap)
-            beatmaps.append(beatmap)
+        existing = set((await session.exec(select(Beatmap.id).where(col(Beatmap.id).in_(candidates)))).all())
+        for bid, resp_dict in candidates.items():
+            if bid not in existing:
+                session.add(await cls.from_resp_no_save(session, resp_dict))
         await session.commit()
-        for beatmap in beatmaps:
-            await session.refresh(beatmap)
-        return beatmaps
+        beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(candidates)))).all()
+        by_id = {beatmap.id: beatmap for beatmap in beatmaps}
+        return [by_id[bid] for bid in candidates]
 
     @classmethod
     async def get_or_fetch(

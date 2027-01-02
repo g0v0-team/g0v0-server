@@ -22,6 +22,7 @@ from app.models.score import GameMode
 from .router import AllStrModel, router
 
 from fastapi import Query
+from sqlalchemy.orm import selectinload
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -162,7 +163,7 @@ class V1Beatmap(AllStrModel):
             title=db_beatmap.beatmapset.title,
             total_length=db_beatmap.total_length,
             version=db_beatmap.version,
-            file_md5=db_beatmap.checksum,
+            file_md5=db_beatmap.checksum or "",
             mode=int(db_beatmap.mode),
             tags=db_beatmap.beatmapset.tags,
             favourite_count=(
@@ -261,14 +262,20 @@ async def get_beatmaps(
         beatmaps = beatmapset.beatmaps[:limit] if len(beatmapset.beatmaps) > limit else beatmapset.beatmaps
     elif user is not None:
         where = Beatmapset.user_id == user if type == "id" or user.isdigit() else Beatmapset.creator == user
-        beatmapsets = (await session.exec(select(Beatmapset).where(where))).all()
+        query = select(Beatmapset).where(where).options(selectinload(Beatmapset.beatmaps))
+        beatmapsets = (await session.exec(query)).all()
         for beatmapset in beatmapsets:
             if len(beatmaps) >= limit:
                 break
             beatmaps.extend(beatmapset.beatmaps)
     elif since is not None:
         beatmapsets = (
-            await session.exec(select(Beatmapset).where(col(Beatmapset.ranked_date) > since).limit(limit))
+            await session.exec(
+                select(Beatmapset)
+                .where(col(Beatmapset.ranked_date) > since)
+                .options(selectinload(Beatmapset.beatmaps))
+                .limit(limit)
+            )
         ).all()
         for beatmapset in beatmapsets:
             if len(beatmaps) >= limit:

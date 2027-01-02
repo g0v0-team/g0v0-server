@@ -3,13 +3,12 @@
 Provides API for users to delete their own scores (if enabled).
 """
 
-import sys
 from typing import Annotated
 
 from app.config import settings
 from app.const import NEW_SCORE_FORMAT_VER
-from app.database import BestScore, ScoreModel
-from app.database.score import Score
+from app.database import ScoreModel
+from app.database.score import Score, get_top_scores_page
 from app.dependencies.database import Database, Redis
 from app.dependencies.storage import StorageService
 from app.dependencies.user import ClientUser
@@ -23,7 +22,6 @@ from app.service.user_cache_service import refresh_user_cache_background
 from .router import router
 
 from fastapi import BackgroundTasks, Path, Query
-from sqlmodel import col, select
 
 logger = log("Score")
 
@@ -85,26 +83,9 @@ async def get_top_scores(
     if cache is not None:
         return cache
 
-    wheres = [
-        Score.gamemode == ruleset,
-        col(Score.id).in_(BestScore.ranked_score_ids(ruleset)),
-    ]
-
-    if page == 1:
-        cursor = sys.maxsize
-    else:
-        cursor = (
-            await session.exec(
-                select(Score.pp).where(*wheres).order_by(col(Score.pp).desc()).offset((page - 1) * 50 - 1).limit(1)
-            )
-        ).first()
-        if cursor is None:
-            return []
-    scores = (
-        await session.exec(
-            select(Score).where(*wheres, col(Score.pp) <= cursor).order_by(col(Score.pp).desc()).limit(50)
-        )
-    ).all()
+    scores = await get_top_scores_page(session, ruleset, page)
+    if not scores:
+        return []
     data = [
         await score.to_resp(session, api_version=NEW_SCORE_FORMAT_VER + 1, includes=ScoreModel.DEFAULT_SCORE_INCLUDES)
         for score in scores

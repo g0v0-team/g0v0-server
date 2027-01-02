@@ -4,19 +4,23 @@ This module provides endpoints for searching, retrieving, downloading,
 and favouriting beatmapsets.
 """
 
+from collections import defaultdict
 import re
 from typing import Annotated, Literal
 from urllib.parse import parse_qs
 
 from app.database import (
     Beatmap,
+    BeatmapPlaycounts,
     Beatmapset,
+    BeatmapsetDict,
     BeatmapsetModel,
     FavouriteBeatmapset,
     Score,
     SearchBeatmapsetsResp,
     User,
 )
+from app.database.beatmap_tags import BeatmapTagVote
 from app.database.beatmapset_ratings import BeatmapRating
 from app.dependencies.beatmap_download import DownloadService
 from app.dependencies.cache import BeatmapsetCacheService, UserCacheService
@@ -45,7 +49,7 @@ from fastapi import (
     Security,
 )
 from fastapi.responses import PlainTextResponse, RedirectResponse
-from httpx import HTTPError
+from httpx import HTTPError, HTTPStatusError
 from pydantic import BaseModel, Field
 from sqlalchemy.dialects.mysql import insert
 from sqlmodel import col, exists, func, select
@@ -151,7 +155,42 @@ async def search_beatmapset(
         await cache_service.cache_search_result(query_hash, cursor_hash, sets.model_dump())
         return sets
     except HTTPError as e:
+        if isinstance(e, HTTPStatusError) and e.response.status_code in (400, 422):
+            raise RequestError(ErrorType.INVALID_REQUEST, status_code=e.response.status_code) from e
         raise RequestError(ErrorType.INTERNAL, {"message": str(e)}) from e
+
+
+async def _apply_viewer_fields(db: Database, result: BeatmapsetDict, user_id: int | None) -> BeatmapsetDict:
+    """Recompute viewer-specific fields even for responses cached by older workers."""
+    beatmaps = result.get("beatmaps", [])
+    playcounts: dict[int, int] = {}
+    tags: dict[int, list[int]] = defaultdict(list)
+    result["has_favourited"] = False
+    if user_id is not None:
+        favourite = exists().where(
+            col(FavouriteBeatmapset.user_id) == user_id,
+            col(FavouriteBeatmapset.beatmapset_id) == result["id"],
+        )
+        result["has_favourited"] = (await db.exec(select(favourite))).one()
+        ids = [bm["id"] for bm in beatmaps]
+        if ids:
+            counts = await db.exec(
+                select(BeatmapPlaycounts.beatmap_id, BeatmapPlaycounts.playcount).where(
+                    BeatmapPlaycounts.user_id == user_id, col(BeatmapPlaycounts.beatmap_id).in_(ids)
+                )
+            )
+            playcounts = dict(counts.all())
+            votes = await db.exec(
+                select(BeatmapTagVote.beatmap_id, BeatmapTagVote.tag_id).where(
+                    BeatmapTagVote.user_id == user_id, col(BeatmapTagVote.beatmap_id).in_(ids)
+                )
+            )
+            for beatmap_id, tag_id in votes:
+                tags[beatmap_id].append(tag_id)
+    for bm in beatmaps:
+        bm["current_user_playcount"] = playcounts.get(bm["id"], 0)
+        bm["current_user_tag_ids"] = tags[bm["id"]]
+    return result
 
 
 @router.get(
@@ -186,23 +225,16 @@ async def lookup_beatmapset(
     Raises:
         RequestError: If beatmap not found.
     """
-    # Try to get from cache first
-    cached_resp = await cache_service.get_beatmap_lookup_from_cache(beatmap_id)
-    if cached_resp:
-        return cached_resp
-
-    try:
-        beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=beatmap_id)
-
-        resp = await BeatmapsetModel.transform(
-            beatmap.beatmapset, user=current_user, includes=BeatmapsetModel.API_INCLUDES
-        )
-
-        # Cache result
+    user_id = current_user.id if current_user is not None else None
+    resp = await cache_service.get_beatmap_lookup_from_cache(beatmap_id)
+    if not resp:
+        try:
+            beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=beatmap_id)
+        except HTTPError as exc:
+            raise RequestError(ErrorType.BEATMAP_NOT_FOUND) from exc
+        resp = await BeatmapsetModel.transform(beatmap.beatmapset, includes=BeatmapsetModel.API_INCLUDES)
         await cache_service.cache_beatmap_lookup(beatmap_id, resp)
-        return resp
-    except HTTPError as exc:
-        raise RequestError(ErrorType.BEATMAP_NOT_FOUND) from exc
+    return await _apply_viewer_fields(db, resp, user_id)
 
 
 @router.get(
@@ -237,22 +269,16 @@ async def get_beatmapset(
     Raises:
         RequestError: If beatmapset not found.
     """
-    # Try to get from cache first
-    cached_resp = await cache_service.get_beatmapset_from_cache(beatmapset_id)
-    if cached_resp:
-        return cached_resp
-
-    try:
-        beatmapset = await Beatmapset.get_or_fetch(db, fetcher, beatmapset_id)
-        if current_user is not None:
-            await db.refresh(current_user)
-        resp = await BeatmapsetModel.transform(beatmapset, includes=BeatmapsetModel.API_INCLUDES, user=current_user)
-
-        # Cache result
+    user_id = current_user.id if current_user is not None else None
+    resp = await cache_service.get_beatmapset_from_cache(beatmapset_id)
+    if not resp:
+        try:
+            beatmapset = await Beatmapset.get_or_fetch(db, fetcher, beatmapset_id)
+        except HTTPError as exc:
+            raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND) from exc
+        resp = await BeatmapsetModel.transform(beatmapset, includes=BeatmapsetModel.API_INCLUDES)
         await cache_service.cache_beatmapset(resp)
-        return resp
-    except HTTPError as exc:
-        raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND) from exc
+    return await _apply_viewer_fields(db, resp, user_id)
 
 
 @router.get(
@@ -378,7 +404,7 @@ async def rate_beatmapset(
     if await current_user.is_restricted(db):
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
-    if not (await db.exec(select(exists()).where(Beatmapset.id == beatmapset_id))).first():
+    if not (await db.exec(select(exists().where(col(Beatmapset.id) == beatmapset_id)))).first():
         raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND)
 
     user_id = current_user.id
@@ -389,10 +415,12 @@ async def rate_beatmapset(
             await db.delete(previous_rating)
     else:
         has_passed = await db.exec(
-            select(exists()).where(
-                Score.user_id == user_id,
-                col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
-                col(Score.passed).is_(True),
+            select(
+                exists().where(
+                    col(Score.user_id) == user_id,
+                    col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
+                    col(Score.passed).is_(True),
+                )
             )
         )
         if not has_passed.first():

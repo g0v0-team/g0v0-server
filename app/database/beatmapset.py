@@ -5,7 +5,7 @@ including metadata, covers, nominations, and transformation logic.
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NotRequired, TypedDict
 
 from app.config import settings
 from app.models.beatmap import BeatmapRankStatus, Genre, Language
@@ -15,11 +15,11 @@ from ._base import DatabaseModel, OnDemand, included, ondemand
 from .beatmap_playcounts import BeatmapPlaycounts
 from .user import User, UserDict
 
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator
 from sqlalchemy import JSON, Boolean, Column, DateTime, Text
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import Mapped
-from sqlmodel import Field, Relationship, SQLModel, col, exists, func, select
+from sqlmodel import Field, Relationship, SQLModel, col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
@@ -43,6 +43,17 @@ BeatmapCovers = TypedDict(
     },
 )
 """TypedDict for beatmapset cover image URLs."""
+
+
+def _normalize_covers(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    covers = dict(value)
+    for key in ("cover", "card", "list", "slimcover"):
+        if not isinstance(covers.get(key), str):
+            fallback = covers.get(f"{key}@2x")
+            covers[key] = fallback if isinstance(fallback, str) else ""
+    return covers
 
 
 class BeatmapHype(BaseModel):
@@ -188,7 +199,7 @@ class BeatmapsetModel(DatabaseModel[BeatmapsetDict]):
     id: int = Field(default=None, primary_key=True, index=True)
     artist: str = Field(index=True)
     artist_unicode: str = Field(index=True)
-    covers: BeatmapCovers | None = Field(sa_column=Column(JSON))
+    covers: Annotated[BeatmapCovers, BeforeValidator(_normalize_covers)] | None = Field(sa_column=Column(JSON))
     creator: str = Field(index=True)
     nsfw: bool = Field(default=False, sa_column=Column(Boolean))
     preview_url: str
@@ -370,13 +381,9 @@ class BeatmapsetModel(DatabaseModel[BeatmapsetDict]):
     ) -> bool:
         from .favourite_beatmapset import FavouriteBeatmapset
 
-        if session is None:
+        if user is None:
             return False
-        query = select(FavouriteBeatmapset).where(FavouriteBeatmapset.beatmapset_id == beatmapset.id)
-        if user is not None:
-            query = query.where(FavouriteBeatmapset.user_id == user.id)
-        existing = (await session.exec(query)).first()
-        return existing is not None
+        return await session.get(FavouriteBeatmapset, (user.id, beatmapset.id)) is not None
 
     @ondemand
     @staticmethod
@@ -545,9 +552,8 @@ class Beatmapset(AsyncAttrs, BeatmapsetModel, table=True):
         from .beatmap import Beatmap
 
         beatmapset_id = resp["id"]
-        beatmapset = await cls.from_resp_no_save(resp)
-        if not (await session.exec(select(exists()).where(Beatmapset.id == beatmapset_id))).first():
-            session.add(beatmapset)
+        if await session.get(cls, beatmapset_id) is None:
+            session.add(await cls.from_resp_no_save(resp))
             await session.commit()
         beatmaps = resp.get("beatmaps", [])
         await Beatmap.from_resp_batch(session, beatmaps, from_=from_)

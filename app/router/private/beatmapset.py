@@ -41,13 +41,15 @@ async def can_rate_beatmapset(
         return False
 
     user_id = current_user.id
-    prev_ratings = (await session.exec(select(BeatmapRating).where(BeatmapRating.user_id == user_id))).first()
+    prev_ratings = await session.get(BeatmapRating, (beatmapset_id, user_id))
     if prev_ratings is not None:
         return False
-    query = select(exists()).where(
-        Score.user_id == user_id,
-        col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
-        col(Score.passed).is_(True),
+    query = select(
+        exists().where(
+            col(Score.user_id) == user_id,
+            col(Score.beatmap).has(col(Beatmap.beatmapset_id) == beatmapset_id),
+            col(Score.passed).is_(True),
+        )
     )
     return (await session.exec(query)).first() or False
 
@@ -70,7 +72,7 @@ async def rate_beatmaps(
         raise RequestError(ErrorType.ACCOUNT_RESTRICTED)
 
     user_id = current_user.id
-    current_beatmapset = (await session.exec(select(exists()).where(Beatmapset.id == beatmapset_id))).first()
+    current_beatmapset = (await session.exec(select(exists().where(col(Beatmapset.id) == beatmapset_id)))).first()
     if not current_beatmapset:
         raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND)
     can_rating = await can_rate_beatmapset(beatmapset_id, session, current_user)
@@ -98,7 +100,7 @@ async def sync_beatmapset(
     current_user: ClientUser,
     immediate: Annotated[bool, Query(description="Whether to sync immediately")] = False,
 ):
-    current_beatmapset = (await session.exec(select(exists()).where(Beatmapset.id == beatmapset_id))).first()
+    current_beatmapset = (await session.exec(select(exists().where(col(Beatmapset.id) == beatmapset_id)))).first()
     if not current_beatmapset:
         raise RequestError(ErrorType.BEATMAPSET_NOT_FOUND)
     user_id = current_user.id
