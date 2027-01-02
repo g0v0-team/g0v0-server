@@ -13,6 +13,9 @@ from app.dependencies.fetcher import Fetcher, get_fetcher
 from app.dependencies.scheduler import get_scheduler
 from app.fetcher.beatmap_raw import NoBeatmapError
 from app.log import logger
+from app.models.score import GameMode
+from app.service.ranking_cache_service import get_ranking_cache_service
+from app.service.user_cache_service import get_user_cache_service
 from app.service.verification_service import lock_user
 
 from sqlmodel import select
@@ -25,7 +28,8 @@ async def _calculate_batch(
     retries: set[int] = set()
     for score_id in score_ids:
         score = await session.get(Score, score_id)
-        if score is None:
+        # The normal processing job owns the initial PP and best-score entry.
+        if score is None or not score.processed:
             continue
         try:
             pp, succeeded = await pre_fetch_and_calculate_pp(score, session, redis, fetcher, raise_when_not_found=True)
@@ -43,7 +47,9 @@ async def _calculate_batch(
     return recalculated, retries
 
 
-async def _apply_recalculated_pp(session: Database, recalculated: dict[int, tuple[int, float]]) -> None:
+async def _apply_recalculated_pp(
+    session: Database, recalculated: dict[int, tuple[int, float]]
+) -> set[tuple[int, GameMode]]:
     # Start a fresh snapshot after fetching, then take the same locks as normal score processing.
     await session.rollback()
     for user_id in sorted({uid for uid, _ in recalculated.values()}):
@@ -52,7 +58,7 @@ async def _apply_recalculated_pp(session: Database, recalculated: dict[int, tupl
     affected_maps = set()
     for score_id, (user_id, pp) in recalculated.items():
         score = await session.get(Score, score_id, with_for_update=True, populate_existing=True)
-        if score is None or score.user_id != user_id:
+        if score is None or score.user_id != user_id or not score.processed:
             continue
         score.pp = pp
         affected_maps.add((user_id, score.gamemode, score.beatmap_id))
@@ -63,7 +69,8 @@ async def _apply_recalculated_pp(session: Database, recalculated: dict[int, tupl
         await rebuild_beatmap_best_pp(session, user_id, gamemode, beatmap_id)
     await session.flush()
 
-    for user_id, gamemode in {(uid, mode) for uid, mode, _ in affected_maps}:
+    affected = {(uid, mode) for uid, mode, _ in affected_maps}
+    for user_id, gamemode in affected:
         stats = (
             await session.exec(
                 select(UserStatistics).where(UserStatistics.user_id == user_id, UserStatistics.mode == gamemode)
@@ -71,6 +78,14 @@ async def _apply_recalculated_pp(session: Database, recalculated: dict[int, tupl
         ).first()
         if stats:
             stats.pp, stats.hit_accuracy = await calculate_user_pp(session, user_id, gamemode)
+    return affected
+
+
+async def _invalidate_recalculated_caches(redis: Redis, affected: set[tuple[int, GameMode]]) -> None:
+    if not affected:
+        return
+    await get_user_cache_service(redis).invalidate_score_batch({uid for uid, _ in affected})
+    await get_ranking_cache_service(redis).invalidate_performance_cache({mode for _, mode in affected})
 
 
 @get_scheduler().scheduled_job("interval", id="recalculate_failed_score", minutes=5)
@@ -95,10 +110,11 @@ async def recalculate_failed_score() -> None:
                     logger.warning("Ignoring invalid score ID in the recalculation queue")
             async with with_db() as session:
                 recalculated, retries = await _calculate_batch(session, redis, fetcher, batch_ids)
-                await _apply_recalculated_pp(session, recalculated)
+                affected = await _apply_recalculated_pp(session, recalculated)
                 await session.commit()
                 retry_ids.update(retries)
                 batch_ids.clear()
+            await _invalidate_recalculated_caches(redis, affected)
     finally:
         # LPOP removes the entire batch before database work. Retain uncommitted
         # scores and defer retries until this run finishes to avoid a tight loop.

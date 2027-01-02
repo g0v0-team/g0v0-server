@@ -4,6 +4,8 @@ from functools import partialmethod
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from tests import mock_redis
+
 from pydantic_settings import BaseSettings
 from sqlalchemy import create_engine
 from sqlmodel import Session, SQLModel, select
@@ -17,6 +19,7 @@ with patch.object(BaseSettings, "__init__", partialmethod(BaseSettings.__init__,
     from app.models.score import GameMode, Rank
     from app.service import score_processing
     from app.service.ranking_cache_service import RankingCacheService
+    from app.service.user_cache_service import UserCacheService
     from app.tasks import calculate_all_user_rank, daily_challenge, recalculate_failed_score
 
 
@@ -36,7 +39,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         scheduler.return_value.add_job.assert_called_once()
 
     async def test_recalculation_retries_failed_score_and_commits_rest(self):
-        redis = AsyncMock()
+        redis = mock_redis({})
         redis.lpop.side_effect = [["11", "invalid", "12"], []]
         session = AsyncMock()
         score = Mock(user_id=10, gamemode=GameMode.OSU)
@@ -53,6 +56,10 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
             patch.object(recalculate_failed_score, "get_redis", return_value=redis),
             patch.object(recalculate_failed_score, "get_fetcher", new=AsyncMock()),
             patch.object(recalculate_failed_score, "lock_user"),
+            patch.object(recalculate_failed_score, "get_user_cache_service", return_value=UserCacheService(redis)),
+            patch.object(
+                recalculate_failed_score, "get_ranking_cache_service", return_value=RankingCacheService(redis)
+            ),
             patch.object(recalculate_failed_score, "rebuild_beatmap_best_pp"),
             patch.object(recalculate_failed_score, "pre_fetch_and_calculate_pp", new=AsyncMock(side_effect=calculate)),
         ):
@@ -61,6 +68,16 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
         assert score.pp == 25.0
         session.commit.assert_awaited_once()
         redis.rpush.assert_awaited_once_with("score:need_recalculate", 11)
+
+    async def test_recalculation_leaves_initial_pp_to_score_processing(self):
+        session = AsyncMock()
+        score = Mock(processed=False, pp=0)
+        session.get.return_value = score
+        with patch.object(recalculate_failed_score, "pre_fetch_and_calculate_pp") as calculate:
+            result, _ = await recalculate_failed_score._calculate_batch(session, AsyncMock(), AsyncMock(), {1})
+        calculate.assert_not_awaited()
+        assert not result
+        assert score.pp == 0
 
     async def test_recalculation_updates_best_and_aggregate_together(self):
         engine = create_engine("sqlite://")
@@ -130,18 +147,43 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
             session.flush.side_effect = db.flush
             session.rollback.side_effect = db.rollback
             session.commit.side_effect = db.commit
-            redis = AsyncMock()
+            storage: dict[str, str] = {}
+            redis = mock_redis(storage)
             with (
                 patch.object(recalculate_failed_score, "with_db") as with_db,
+                patch.object(recalculate_failed_score, "get_user_cache_service", return_value=UserCacheService(redis)),
+                patch.object(
+                    recalculate_failed_score, "get_ranking_cache_service", return_value=RankingCacheService(redis)
+                ),
                 patch.object(recalculate_failed_score, "get_redis", return_value=redis),
                 patch.object(recalculate_failed_score, "get_fetcher", new=AsyncMock()),
                 patch.object(recalculate_failed_score, "pre_fetch_and_calculate_pp") as calculate,
             ):
                 with_db.return_value.__aenter__.return_value = session
                 for pp, expected_id, expected_pp in ((250, 1, 250), (50, 2, 80), (120, 1, 120)):
+                    unaffected = {
+                        "user:100": "other",
+                        "v1_user:100": "other",
+                        "ranking:taiko:performance:page:1": "other",
+                    }
+                    storage.update(unaffected)
+                    for key in (
+                        "user:10",
+                        "user:10:card",
+                        "user:10:ruleset:osu",
+                        "v1_user:10:ruleset:osu",
+                        "user:10:scores:best:limit:100",
+                        "ranking:osu:performance:page:1",
+                        "ranking:stats:osu:performance:JP",
+                        "country_ranking:stats:osu",
+                        "team_ranking:osu:page:1",
+                        "top_scores:osu:page:1",
+                    ):
+                        storage[key] = "stale"
                     redis.lpop.side_effect = [["1"], []]
                     calculate.return_value = (pp, True)
                     await recalculate_failed_score.recalculate_failed_score()
+                    assert storage == unaffected
                     best = db.exec(select(BestScore)).one()
                     assert (best.score_id, best.pp) == (expected_id, expected_pp)
                     assert db.exec(select(UserStatistics)).one().pp == expected_pp
@@ -223,7 +265,7 @@ class TestJobRuntime(IsolatedAsyncioTestCase):
             assert db.exec(select(RankTop)).one().date == yesterday
 
     async def test_full_cache_refresh_runs_each_query_sequentially(self):
-        redis = AsyncMock()
+        redis = mock_redis({})
         session = AsyncMock()
         cache = RankingCacheService(redis)
         active = False

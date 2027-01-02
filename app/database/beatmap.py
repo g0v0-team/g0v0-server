@@ -329,6 +329,16 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
 
     @classmethod
     async def from_resp_batch(cls, session: AsyncSession, inp: list[BeatmapDict], from_: int = 0) -> list["Beatmap"]:
+        ids = await cls.stage_from_resp_batch(session, inp, from_)
+        if not ids:
+            return []
+        await session.commit()
+        beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(ids)))).all()
+        by_id = {beatmap.id: beatmap for beatmap in beatmaps}
+        return [by_id[bid] for bid in ids]
+
+    @classmethod
+    async def stage_from_resp_batch(cls, session: AsyncSession, inp: list[BeatmapDict], from_: int = 0) -> list[int]:
         candidates = {}
         for resp_dict in inp:
             bid = resp_dict.get("id")
@@ -348,10 +358,7 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
         for bid, resp_dict in candidates.items():
             if bid not in existing:
                 session.add(await cls.from_resp_no_save(session, resp_dict))
-        await session.commit()
-        beatmaps = (await session.exec(select(Beatmap).where(col(Beatmap.id).in_(candidates)))).all()
-        by_id = {beatmap.id: beatmap for beatmap in beatmaps}
-        return [by_id[bid] for bid in candidates]
+        return list(candidates)
 
     @classmethod
     async def get_or_fetch(
@@ -377,8 +384,7 @@ class Beatmap(AsyncAttrs, BeatmapModel, table=True):
             r = await session.exec(select(Beatmapset.id).where(Beatmapset.id == beatmapset_id))
             if not r.first():
                 set_resp = await fetcher.get_beatmapset(beatmapset_id)
-                resp_id = resp.get("id")
-                await Beatmapset.from_resp(session, set_resp, from_=resp_id or 0)
+                await Beatmapset.from_resp(session, set_resp, requested=resp)
             return await Beatmap.from_resp(session, resp)
         return beatmap
 

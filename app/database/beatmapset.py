@@ -548,15 +548,28 @@ class Beatmapset(AsyncAttrs, BeatmapsetModel, table=True):
         session: AsyncSession,
         resp: BeatmapsetDict,
         from_: int = 0,
+        *,
+        requested: "BeatmapDict | None" = None,
     ) -> "Beatmapset":
         from .beatmap import Beatmap
 
         beatmapset_id = resp["id"]
-        if await session.get(cls, beatmapset_id) is None:
-            session.add(await cls.from_resp_no_save(resp))
+        try:
+            if await session.get(cls, beatmapset_id) is None:
+                session.add(await cls.from_resp_no_save(resp))
+                await session.flush()
+            beatmaps = resp.get("beatmaps", [])
+            if requested is not None:
+                # Prefer the single-map response, even when the set omits this difficulty.
+                if requested.get("beatmapset_id") != beatmapset_id:
+                    raise ValueError("beatmapset_id does not match the requested beatmap")
+                session.add(await Beatmap.from_resp_no_save(session, requested))
+                from_ = requested["id"]
+            await Beatmap.stage_from_resp_batch(session, beatmaps, from_)
             await session.commit()
-        beatmaps = resp.get("beatmaps", [])
-        await Beatmap.from_resp_batch(session, beatmaps, from_=from_)
+        except Exception:
+            await session.rollback()
+            raise
         beatmapset = (await session.exec(select(Beatmapset).where(Beatmapset.id == beatmapset_id))).one()
         return beatmapset
 

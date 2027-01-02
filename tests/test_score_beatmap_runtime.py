@@ -88,20 +88,21 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
                     beatmap_status=BeatmapRankStatus.RANKED,
                 )
             )
-            session.add(
-                Beatmap(
-                    id=10,
-                    beatmapset_id=1,
-                    user_id=5,
-                    mode=GameMode.TAIKO,
-                    total_length=100,
-                    version="a",
-                    url="url",
-                    checksum=None,
-                    last_updated=now,
-                    beatmap_status=BeatmapRankStatus.RANKED,
+            for bid in (10, 11):
+                session.add(
+                    Beatmap(
+                        id=bid,
+                        beatmapset_id=1,
+                        user_id=5,
+                        mode=GameMode.TAIKO,
+                        total_length=100,
+                        version=str(bid),
+                        url="url",
+                        checksum=None,
+                        last_updated=now,
+                        beatmap_status=BeatmapRankStatus.RANKED,
+                    )
                 )
-            )
             session.commit()
 
         def execute(query):
@@ -114,8 +115,67 @@ class TestScoreBeatmapRuntime(IsolatedAsyncioTestCase):
         db.exec.side_effect = execute
         for user, since in (("creator", None), (None, datetime(2025, 1, 1, tzinfo=UTC))):
             result = await get_beatmaps(db, AsyncMock(), AsyncMock(), user=user, since=since)
-            assert [row.beatmap_id for row in result] == [10]
-            assert result[0].file_md5 == ""
+            assert {row.beatmap_id for row in result} == {10, 11}
+            assert all(row.file_md5 == "" for row in result)
+            limited = await get_beatmaps(db, AsyncMock(), AsyncMock(), user=user, since=since, limit=1)
+            assert len(limited) == 1
+            assert limited[0].beatmap_id == result[0].beatmap_id
+
+    async def test_failed_import_rolls_back_set_and_requested_difficulty(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        tables = Beatmap.metadata.tables
+        Beatmap.metadata.create_all(engine, tables=[tables[name] for name in ("beatmapsets", "beatmaps", "failtime")])
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        requested = {
+            "id": 10,
+            "beatmapset_id": 1,
+            "user_id": 5,
+            "mode": GameMode.OSU,
+            "total_length": 100,
+            "version": "a",
+            "url": "url",
+            "last_updated": now,
+            "ranked": 1,
+        }
+        sibling = dict(requested, id=11, ranked=99)
+        fetcher = AsyncMock()
+        fetcher.get_beatmap.return_value = requested
+        fetcher.get_beatmapset.return_value = {
+            "id": 1,
+            "artist": "a",
+            "artist_unicode": "a",
+            "covers": None,
+            "creator": "creator",
+            "preview_url": "",
+            "title": "x",
+            "title_unicode": "x",
+            "user_id": 5,
+            "video": False,
+            "last_updated": now,
+            "submitted_date": now,
+            "ranked": 1,
+            "beatmaps": [requested, sibling],
+        }
+        with Session(engine) as session:
+            db = AsyncMock()
+            db.add = session.add
+            db.get.side_effect = session.get
+            db.exec.side_effect = session.exec
+            db.flush.side_effect = session.flush
+            db.commit.side_effect = session.commit
+            db.rollback.side_effect = session.rollback
+            with self.assertRaisesRegex(ValueError, "99"):  # noqa: PT027
+                await Beatmap.get_or_fetch(db, fetcher, bid=10)
+            db.commit.assert_not_awaited()
+            assert session.get(Beatmapset, 1) is None
+            assert session.get(Beatmap, 10) is None
+
+            sibling["ranked"] = 1
+            beatmap = await Beatmap.get_or_fetch(db, fetcher, bid=10)
+            db.commit.assert_awaited_once()
+            assert beatmap.id == 10
+            assert session.get(Beatmap, 11) is not None
 
     async def test_added_difficulty_is_saved_before_cache_invalidation(self):
         db = AsyncMock()

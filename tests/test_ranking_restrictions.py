@@ -4,6 +4,8 @@ import sqlite3
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from tests import mock_redis
+
 from fastapi import BackgroundTasks
 from pydantic_settings import BaseSettings
 from sqlalchemy import create_engine
@@ -65,10 +67,7 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
         ]
         for sort, country, expected in cases:
             with self.subTest(sort=sort, country=country):
-                redis = AsyncMock()
-                storage = {}
-                redis.get.side_effect = storage.get
-                redis.set.side_effect = lambda key, value, **_kwargs: storage.update({key: value})
+                redis = mock_redis({})
                 cache = RankingCacheService(redis)
                 with (
                     patch.object(ranking, "get_redis", return_value=redis),
@@ -89,16 +88,7 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
                     assert live == cached
 
     async def test_shrinking_ranking_evicts_only_obsolete_pages(self):
-        redis = AsyncMock()
-        storage = {}
-        redis.get.side_effect = storage.get
-        redis.set.side_effect = lambda key, value, **_kwargs: storage.update({key: value})
-
-        def unlink(*keys):
-            for key in keys:
-                storage.pop(key, None)
-
-        redis.unlink.side_effect = unlink
+        redis = mock_redis({})
         cache = RankingCacheService(redis)
         mode = GameMode.OSU
         await cache.cache_ranking(mode, "score", [{"user_id": 4}], "JP", 2)
@@ -120,8 +110,26 @@ class TestRankingRestrictions(IsolatedAsyncioTestCase):
             result = await ranking.get_user_ranking(self.db, BackgroundTasks(), mode, "score", None, "JP", 3)
         assert result == {"ranking": [], "total": 0}
 
+    async def test_refresh_evicts_on_demand_page_containing_newly_restricted_player(self):
+        redis = mock_redis({})
+        cache = RankingCacheService(redis)
+        mode = GameMode.OSU
+        for uid in range(10, 59):
+            self.conn.exec_driver_sql("INSERT INTO lazer_users VALUES (?, 'US')", (uid,))
+            self.conn.exec_driver_sql("INSERT INTO lazer_user_statistics VALUES (?,'OSU',900,900,1)", (uid,))
+        await cache.cache_ranking(mode, "performance", [{"user_id": 4}, {"user_id": 5}], page=2)
+        self.conn.exec_driver_sql("INSERT INTO user_account_history VALUES (5,'RESTRICTION',1,0,'2020-01-01','SECOND')")
+        with (
+            patch.object(ranking, "get_redis", return_value=redis),
+            patch.object(ranking, "get_ranking_cache_service", return_value=cache),
+            patch.object(UserStatisticsModel, "transform", side_effect=lambda uid, **_kw: {"user_id": uid}),
+        ):
+            await cache.refresh_ranking_cache(self.db, mode, "performance", max_pages=1)
+            result = await ranking.get_user_ranking(self.db, BackgroundTasks(), mode, "performance", None, None, 2)
+        assert result == {"ranking": [{"user_id": 4}], "total": 51}
+
     async def test_failed_ranking_page_rolls_back_before_next_page(self):
-        redis = AsyncMock()
+        redis = mock_redis({})
         cache = RankingCacheService(redis)
         events = []
 

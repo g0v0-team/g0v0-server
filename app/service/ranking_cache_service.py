@@ -4,6 +4,8 @@ Caches user ranking data to reduce database load.
 """
 
 import asyncio
+from collections import defaultdict
+from collections.abc import Sequence
 import json
 from typing import TYPE_CHECKING, Literal
 
@@ -302,6 +304,27 @@ class RankingCacheService:
             logger.error(f"Error getting cached top scores: {e}")
             return None
 
+    async def _evict_stale_pages(self, prefix: str, last_page: int, cached_pages: dict[str, list[str]] | None) -> None:
+        keys = await scan_keys(self.redis, f"{prefix}:*") if cached_pages is None else cached_pages.get(prefix, [])
+        stale_keys = [key for key in keys if (page := key.rpartition(":")[2]).isdecimal() and int(page) > last_page]
+        if stale_keys:
+            await self.redis.unlink(*stale_keys)
+
+    @staticmethod
+    async def _build_ranking_page(
+        rows: Sequence[UserStatistics], include: list[str], country: str | None
+    ) -> list[dict]:
+        ranking_data = []
+        for statistics in rows:
+            entry = await UserStatisticsModel.transform(statistics, includes=include, user_country=country)
+            if settings.enable_asset_proxy:
+                try:
+                    entry = await replace_asset_urls(entry)
+                except Exception as e:
+                    logger.warning(f"Asset proxy processing failed for ranking cache: {e}")
+            ranking_data.append(entry)
+        return ranking_data
+
     async def refresh_ranking_cache(
         self,
         session: AsyncSession,
@@ -309,6 +332,8 @@ class RankingCacheService:
         type: Literal["performance", "score"],
         country: str | None = None,
         max_pages: int | None = None,  # Allow None to use config default
+        *,
+        cached_pages: dict[str, list[str]] | None = None,
     ) -> None:
         """Refresh ranking cache."""
         if self._refreshing:
@@ -340,13 +365,10 @@ class RankingCacheService:
             total_users_query = select(func.count()).select_from(UserStatistics).where(eligible)
             total_users = (await session.exec(total_users_query)).one()
 
-            # A shorter ranking must not leave pages from a previous refresh visible.
+            # On-demand requests can cache pages beyond the scheduled refresh depth.
             last_page = (total_users + USER_RANKING_PAGE_SIZE - 1) // USER_RANKING_PAGE_SIZE
-            if last_page < max_pages:
-                stale_keys = [
-                    self._get_cache_key(ruleset, type, country, page) for page in range(last_page + 1, max_pages + 1)
-                ]
-                await self.redis.unlink(*stale_keys)
+            prefix = self._get_cache_key(ruleset, type, country).rpartition(":")[0]
+            await self._evict_stale_pages(prefix, min(last_page, max_pages), cached_pages)
 
             # Calculate statistics
             stats = {
@@ -377,25 +399,8 @@ class RankingCacheService:
                         await session.commit()
                         break  # No more data
 
-                    # Convert to response format and ensure proper serialization
-                    ranking_data = []
-                    for statistics in statistics_data:
-                        user_stats_resp = await UserStatisticsModel.transform(
-                            statistics, includes=include, user_country=country
-                        )
-
-                        user_dict = user_stats_resp
-
-                        # Apply resource proxy processing
-                        if settings.enable_asset_proxy:
-                            try:
-                                user_dict = await replace_asset_urls(user_dict)
-                            except Exception as e:
-                                logger.warning(f"Asset proxy processing failed for ranking cache: {e}")
-
-                        ranking_data.append(user_dict)
-
                     # Serialize user.team before commit expires the ORM objects.
+                    ranking_data = await self._build_ranking_page(statistics_data, include, country)
                     await self.cache_ranking(ruleset, type, ranking_data, country, page, raise_on_error=True)
                     await session.commit()
 
@@ -572,11 +577,16 @@ class RankingCacheService:
 
         top_countries = [country for country, _ in countries_query]
 
+        # Scan once for the entire refresh, including country-specific rankings.
+        cached_pages: dict[str, list[str]] = defaultdict(list)
+        for key in await scan_keys(self.redis, "ranking:*:page:*"):
+            cached_pages[key.rpartition(":")[0]].append(key)
+
         # Each refresh uses the same session and the service-wide refresh guard.
         for country in (None, *top_countries):
             for mode in game_modes:
                 for ranking_type in ranking_types:
-                    await self.refresh_ranking_cache(session, mode, ranking_type, country)
+                    await self.refresh_ranking_cache(session, mode, ranking_type, country, cached_pages=cached_pages)
 
         # Regional rankings
         for mode in game_modes:
@@ -584,6 +594,29 @@ class RankingCacheService:
             await self.refresh_top_scores_cache(session, mode)
 
         logger.info("All ranking cache refresh completed")
+
+    async def invalidate_performance_cache(self, modes: set[GameMode]) -> None:
+        """Invalidate ranking pages and totals affected by a PP recalculation."""
+        prefixes = tuple(
+            prefix
+            for mode in modes
+            for prefix in (
+                f"ranking:{mode}:performance:",
+                f"ranking:stats:{mode}:performance",
+                f"country_ranking:{mode}:",
+                f"team_ranking:{mode}:",
+                f"top_scores:{mode}:",
+            )
+        )
+        totals = {f"{kind}_ranking:stats:{mode}" for mode in modes for kind in ("country", "team")}
+        try:
+            keys = await scan_keys(self.redis, "*ranking:*")
+            keys.extend(await scan_keys(self.redis, "top_scores:*"))
+            stale = [key for key in keys if key in totals or key.startswith(prefixes)]
+            if stale:
+                await self.redis.unlink(*stale)
+        except Exception as e:
+            logger.error(f"Error invalidating performance caches: {e}")
 
     async def invalidate_cache(
         self,

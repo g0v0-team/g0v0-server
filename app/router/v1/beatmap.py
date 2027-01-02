@@ -221,7 +221,7 @@ async def _get_mapper_or_recent_beatmaps(
     for beatmapset in (await session.exec(query)).all():
         if len(beatmaps) >= limit:
             break
-        beatmaps.extend(beatmapset.beatmaps)
+        beatmaps.extend(beatmapset.beatmaps[: limit - len(beatmaps)])
     return beatmaps
 
 

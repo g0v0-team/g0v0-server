@@ -78,11 +78,10 @@ class UserCacheService:
         """Invalidate V1 user cache."""
         try:
             # Delete V1 user info cache
-            pattern = f"v1_user:{user_id}*"
-            keys = await scan_keys(self.redis, pattern)
-            if keys:
-                await self.redis.unlink(*keys)
-                logger.info(f"Invalidated {len(keys)} V1 cache entries for user {user_id}")
+            keys = [self._get_v1_user_cache_key(user_id), *(self._get_v1_user_cache_key(user_id, m) for m in GameMode)]
+            removed = await self.redis.unlink(*keys)
+            if removed:
+                logger.info(f"Invalidated {removed} V1 cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating V1 user cache: {e}")
 
@@ -334,6 +333,20 @@ class UserCacheService:
                 logger.info(f"Invalidated {len(keys)} score cache entries for user {user_id}")
         except Exception as e:
             logger.error(f"Error invalidating user scores cache: {e}")
+
+    async def invalidate_score_batch(self, user_ids: set[int]) -> None:
+        """Clear score-dependent caches with one scan for the entire batch."""
+        for user_id in user_ids:
+            await self.invalidate_user_cache(user_id)
+            await self.invalidate_v1_user_cache(user_id)
+        prefixes = tuple(f"user:{uid}:scores:" for uid in user_ids)
+        try:
+            keys = await scan_keys(self.redis, "user:*:scores:*")
+            stale = [key for key in keys if key.startswith(prefixes)]
+            if stale:
+                await self.redis.unlink(*stale)
+        except Exception as e:
+            logger.error(f"Error invalidating score caches: {e}")
 
     async def invalidate_user_beatmapsets_cache(self, user_id: int):
         """Invalidate user beatmapsets cache."""
